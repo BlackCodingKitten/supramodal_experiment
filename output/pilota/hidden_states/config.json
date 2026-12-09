@@ -1,0 +1,26 @@
+{
+  "pilot_config": {
+    "model": "WeMM-Video-2B",
+    "dtype": "bfloat16",
+    "prompt": "How many times does the action repeat? Respond with a single integer.",
+    "video": {
+      "fps": 8.0,
+      "max_frames": 256,
+      "total_pixels": 8388608
+    },
+    "max_new_tokens": 16,
+    "do_sample": false,
+    "enable_thinking": false,
+    "torch": "2.10.0+cu130",
+    "transformers": "5.2.0",
+    "dataset_sha256": "75f9cb64a1a94bcad6f98474bcd477afd6c8836a3979f8b92274be84b579bce4"
+  },
+  "max_new_tokens": 1,
+  "position": "last prefill token",
+  "storage_dtype": "float32",
+  "shape": [
+    139,
+    25,
+    2048
+  ]
+}
