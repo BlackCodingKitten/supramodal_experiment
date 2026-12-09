@@ -1,0 +1,29 @@
+{
+  "n_pairs_total": 143,
+  "n_pairs_evaluated": 139,
+  "n_pairs_corrupted": 4,
+  "by_modality": {
+    "audio": {
+      "n_total": 143,
+      "n_evaluated": 143,
+      "n_corrupted": 0,
+      "accuracy": 0.2027972028,
+      "valid_rate": 1.0,
+      "mae": 2.0979020979,
+      "mean_seconds": 0.2436223776
+    },
+    "video": {
+      "n_total": 143,
+      "n_evaluated": 139,
+      "n_corrupted": 4,
+      "accuracy": 0.0791366906,
+      "valid_rate": 0.9856115108,
+      "mae": 3.2773722628,
+      "mean_seconds": 0.9745524476
+    }
+  },
+  "valid_pairs": 137,
+  "agreement_evaluated_pairs": 0.15827338129496402,
+  "agreement_valid_pairs": 0.16058394160583941,
+  "both_correct_rate": 0.03597122302158273
+}

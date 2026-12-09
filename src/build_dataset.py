@@ -8,7 +8,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 RAW_DIR = ROOT / "data" / "raw"
 ANNOTATIONS_DIR = RAW_DIR / "data"
-OUTPUT_DIR = ROOT / "data" / "processed"
+OUTPUT_DIR = ROOT / "dataset" 
 
 TASK = "04_temporal/count"
 
@@ -66,22 +66,81 @@ def extract_numerosity(sample: dict[str, Any]) -> int:
     raise ValueError(f"Formato risposta non riconosciuto: {answer_text!r}")
 
 
-def index_samples(samples: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Indicizza i campioni tramite il percorso normalizzato senza estensione."""
-    indexed: dict[str, dict[str, Any]] = {}
+
+def index_samples(
+    samples: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Indicizza gli stimoli e gestisce le annotazioni duplicate."""
+
+    from collections import defaultdict
+
+    grouped = defaultdict(list)
 
     for sample in samples:
         stimulus = Path(sample["conditions"]["input"])
-        # Nota: se audio e video sono in sottocartelle diverse (es. audio/id.wav e video/id.mp4),
-        # sostituire la riga seguente con: event_id = stimulus.stem
         event_id = stimulus.with_suffix("").as_posix()
+        grouped[event_id].append(sample)
 
-        if event_id in indexed:
-            raise ValueError(f"Evento duplicato trovato: {event_id}")
+    indexed: dict[str, dict[str, Any]] = {}
 
-        indexed[event_id] = sample
+    duplicate_groups = 0
+    removed_duplicates = 0
+    conflicting_groups = 0
+    malformed_groups = 0
+    excluded_annotations = 0
+
+    for event_id, group in grouped.items():
+
+        if len(group) > 1:
+            duplicate_groups += 1
+
+        # Estrazione delle numerosità
+        try:
+            labels = {
+                extract_numerosity(sample)
+                for sample in group
+            }
+        except (ValueError, KeyError, TypeError) as err:
+            malformed_groups += 1
+            excluded_annotations += len(group)
+            print(f"[MALFORMED] {event_id}: {err}")
+            continue
+
+        # Verifica dei percorsi
+        paths = {
+            Path(sample["conditions"]["input"]).as_posix()
+            for sample in group
+        }
+
+        # Esclusione degli stimoli ambigui
+        if len(labels) != 1 or len(paths) != 1:
+            conflicting_groups += 1
+            excluded_annotations += len(group)
+
+            print(f"\n[CONFLICT] {event_id}")
+            print(f"  Numerosità: {sorted(labels)}")
+            print(f"  Percorsi: {sorted(paths)}")
+
+            continue
+
+        # Conservazione di una sola annotazione
+        indexed[event_id] = group[0]
+
+        removed_duplicates += len(group) - 1
+
+    print("\n" + "=" * 60)
+    print("REPORT DEDUPLICAZIONE")
+    print("=" * 60)
+    print(f"Campioni originali:       {len(samples)}")
+    print(f"Gruppi duplicati:         {duplicate_groups}")
+    print(f"Duplicati rimossi:        {removed_duplicates}")
+    print(f"Gruppi discordanti:       {conflicting_groups}")
+    print(f"Gruppi malformati:        {malformed_groups}")
+    print(f"Annotazioni escluse:      {excluded_annotations}")
+    print(f"Eventi unici validi:      {len(indexed)}")
 
     return indexed
+
 
 
 def build_paired_dataset() -> None:
