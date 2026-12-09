@@ -1,0 +1,16 @@
+{
+  "shape": [
+    139,
+    25,
+    2048
+  ],
+  "n_source_groups": 134,
+  "n_distances": 9586,
+  "group_rule": "remove trailing \\.\\d+$ from event_id",
+  "distance": "cosine / absolute numerical difference",
+  "controls": "ranked absolute difference and pair mean of log1p token counts, both modalities",
+  "n_permutations": 2000,
+  "seed": 42,
+  "permutation_subset_n": 134,
+  "permutation": "unadjusted numerical RSA; one lexicographically first event per source; two-sided max abs rho"
+}
