@@ -57,14 +57,14 @@ def collect_model_summary(model_key: str, dataset_name: str) -> dict[str, Any] |
         if "cv_scheme" in pdf.columns:
             pdf = pdf[pdf["cv_scheme"] == "source_group_kfold"]
 
-        for (tr, te), grp in pdf[pdf["kind"] == "hidden_state"].groupby(["train", "test"]):
+        for (tr, te), grp in pdf[pdf["kind"] == "hidden_state"].dropna(subset=["spearman"]).groupby(["train", "test"]):
             best = grp.loc[grp["spearman"].idxmax()]
             prefix = f"probe_{tr}_to_{te}"
             row[f"{prefix}_best_layer"] = int(best["layer"])
             row[f"{prefix}_spearman"] = float(best["spearman"])
             row[f"{prefix}_p_fwer_global"] = float(best.get("p_fwer_global", np.nan))
 
-        for m, grp in pdf[pdf["kind"] == "combined"].groupby("train"):
+        for m, grp in pdf[pdf["kind"] == "combined"].dropna(subset=["delta_r2_vs_confounds"]).groupby("train"):
             best_c = grp.loc[grp["delta_r2_vs_confounds"].idxmax()]
             row[f"combined_{m}_best_layer"] = int(best_c["layer"])
             row[f"combined_{m}_delta_r2"] = float(best_c["delta_r2_vs_confounds"])
@@ -73,15 +73,15 @@ def collect_model_summary(model_key: str, dataset_name: str) -> dict[str, Any] |
 
     if rsa_csv.exists():
         rdf = pd.read_csv(rsa_csv)
-        for comp, grp in rdf.groupby("comparison"):
+        for comp, grp in rdf.dropna(subset=["partial_rho"]).groupby("comparison"):
             best_r = grp.loc[grp["partial_rho"].idxmax()]
             c_clean = comp.replace("-", "_")
             row[f"rsa_{c_clean}_best_layer"] = int(best_r["layer"])
             row[f"rsa_{c_clean}_partial_rho"] = float(best_r["partial_rho"])
             row[f"rsa_{c_clean}_p_partial_fwer"] = float(best_r.get("p_partial_fwer", np.nan))
 
-    if align_csv.exists():
-        adf = pd.read_csv(align_csv)
+    if align_csv.exists() and not pd.read_csv(align_csv).dropna(subset=["cos_raw_orth_confounds"]).empty:
+        adf = pd.read_csv(align_csv).dropna(subset=["cos_raw_orth_confounds"])
         best_a = adf.loc[adf["cos_raw_orth_confounds"].idxmax()]
         row["align_best_layer"] = int(best_a["layer"])
         row["align_cos_raw"] = float(best_a["cos_raw"])
@@ -119,6 +119,34 @@ def run_cross_model_analysis(dataset_name: str = "extremcount", model_keys: list
 
     summary_df = pd.DataFrame(rows)
     summary_df.to_csv(out_dir / "cross_model_summary.csv", index=False)
+    curve_rows = []
+    for rec in rows:
+        base = Path(rec["output_dir"])
+        hc = safe_read_json(base / "hidden_states" / "config.json") or {}
+        L = hc.get("shape", [0,0,0])[1] - 1
+        for rel, group_cols, cols in [("linear_probe/metrics.csv", ["train","test"], ["spearman"]), ("rsa/metrics.csv", ["comparison"], ["rho","partial_rho"]), ("probe_alignment/metrics.csv", [], ["cos_raw","cos_raw_orth_confounds","cos_haufe_pattern"])]:
+            path = base / rel
+            if not path.exists(): continue
+            df = pd.read_csv(path)
+            if "cv_scheme" in df: df = df[(df.cv_scheme=="source_group_kfold") & (df.kind=="hidden_state")]
+            if df.empty: continue
+            denom = L if L>0 else df.layer.max()
+            if denom<=0: continue
+            for key, sub in (df.groupby(group_cols) if group_cols else [("all",df)]):
+                for col in cols:
+                    if col not in sub: continue
+                    for r in sub.itertuples():
+                        curve_rows.append(dict(model_key=rec["model_key"],analysis=rel.split("/")[0],comparison=str(key),metric=col,layer=r.layer,d_norm=r.layer/denom,value=getattr(r,col)))
+    curves = pd.DataFrame(curve_rows)
+    curves.to_csv(out_dir / "depth_normalized_curves.csv",index=False)
+    if not curves.empty:
+        for (analysis,metric,comparison), grp in curves.groupby(["analysis","metric","comparison"]):
+            fig, ax = plt.subplots(figsize=(8,4))
+            for k,sub in grp.groupby("model_key"):
+                sub=sub.sort_values("d_norm"); ax.plot(sub.d_norm,sub.value,label=k)
+            ax.set(xlabel="Relative depth",ylabel=metric,title=f"{analysis}: {comparison}"); ax.legend()
+            name = "".join(c if c.isalnum() else "_" for c in f"{analysis}_{metric}_{comparison}")
+            fig.tight_layout(); fig.savefig(out_dir/f"depth_{name}.png",dpi=160); plt.close(fig)
 
     if not summary_df.empty and "align_cos_orth" in summary_df.columns:
         valid_plot = summary_df.dropna(subset=["align_cos_orth"])

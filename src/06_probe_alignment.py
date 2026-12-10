@@ -13,10 +13,12 @@ from tqdm import tqdm
 from config import (
     MODALITIES,
     N_PERM,
+    N_BOOT,
     N_SPLITS,
     RIDGE_ALPHA_GRID,
     SEED,
     exact_group_permutations,
+    orthonormal_span,
     extract_source_groups,
     get_prefill_length_col,
     parse_args,
@@ -28,8 +30,8 @@ _probe_mod = importlib.import_module("04_linear_probe")
 select_alpha_nested_cv = _probe_mod.select_alpha_nested_cv
 
 EXTRINSIC_CONFOUNDS = {
-    "audio": ["audio_duration_s", "audio_log_rms", "audio_env_std"],
-    "video": ["video_duration_s", "video_motion_mean", "video_motion_std"],
+    "audio": ["audio_duration_s", "audio_log_rms", "audio_env_std", "audio_onset_rate"],
+    "video": ["video_duration_s", "video_motion_mean", "video_motion_std", "video_motion_peak_rate"],
 }
 OPTIONAL_RHYTHM_COLS = ["rhythmic_regularity", "ioi_cv"]
 
@@ -117,13 +119,33 @@ def precompute_projectors_nested_cv(
     chosen_alphas: list[float] = []
     for f, (train_idx, _) in enumerate(splits):
         n_tr = len(train_idx)
-        alpha_opt = select_alpha_nested_cv(X[train_idx], y[train_idx], groups_arr[train_idx], alpha_grid)
+        alpha_opt = float(X.shape[1])  # label-independent for exact permutation
         chosen_alphas.append(alpha_opt)
         scaler = StandardScaler().fit(X[train_idx])
         Xs = scaler.transform(X[train_idx])
         K = Xs @ Xs.T + alpha_opt * np.eye(n_tr, dtype=np.float64)
         P_raw[f, :, :n_tr] = np.linalg.solve(K, Xs).T / scaler.scale_[:, None]
     return P_raw, chosen_alphas
+
+
+def independent_reliability(Xa, Xv, y, groups, seed=SEED, n_repeats=20):
+    rng = np.random.default_rng(seed)
+    g = np.asarray(groups)
+    unique = np.unique(g)
+    def fit(X, ids):
+        x = X[ids]; z = StandardScaler().fit(x); xs = z.transform(x)
+        yy = y[ids] - y[ids].mean()
+        w = (xs.T @ np.linalg.solve(xs @ xs.T + X.shape[1] * np.eye(len(ids)), yy)) / z.scale_
+        return unit_vec(w)
+    vals = []
+    for _ in range(n_repeats):
+        gs = rng.permutation(unique); k = len(gs)//2
+        a = np.flatnonzero(np.isin(g, gs[:k])); b = np.flatnonzero(np.isin(g, gs[k:]))
+        if min(len(a),len(b)) < 2: continue
+        wa, wb = fit(Xa,a), fit(Xa,b); va,vb = fit(Xv,a),fit(Xv,b)
+        vals.append([wa@wb, va@vb, (wa@vb+wb@va)/2])
+    result = np.nanmean(vals,axis=0) if vals else [np.nan]*3
+    return dict(split_half_rel_audio=result[0], split_half_rel_video=result[1], independent_split_cos=result[2])
 
 
 def main() -> None:
@@ -173,7 +195,7 @@ def main() -> None:
                 C_imp = np.where(np.isfinite(C_tr), C_tr, med[None, :])
                 Cc = C_imp - C_imp.mean(axis=0, keepdims=True)
                 W_ctrl = proj[m][l, f, :, :n_tr] @ Cc
-                Q, _ = np.linalg.qr(W_ctrl, mode="reduced")
+                Q = orthonormal_span(W_ctrl)
                 Q_ctrls[(m, l, f)] = Q
 
     rows = []
@@ -189,7 +211,8 @@ def main() -> None:
         w_raw = {m: np.zeros((N_SPLITS, hidden_dim)) for m in MODALITIES}
         w_orth = {m: np.zeros((N_SPLITS, hidden_dim)) for m in MODALITIES}
         a_haufe = {m: np.zeros((N_SPLITS, hidden_dim)) for m in MODALITIES}
-        cos_f, cos_orth_f, cos_haufe_f = [], [], []
+        cos_f, cos_orth_f, cos_haufe_f, cos_haufe_orth_f = [], [], [], []
+        h_orth = {m: np.zeros((N_SPLITS, hidden_dim)) for m in MODALITIES}
 
         for f, (train_idx, _) in enumerate(splits):
             n_tr = len(train_idx)
@@ -201,9 +224,14 @@ def main() -> None:
                 w_raw[m][f] = unit_vec(wr)
                 w_orth[m][f] = unit_vec(wo)
                 a_haufe[m][f] = ah
+                Xtr = np.asarray(states[m][train_idx,l,:], float)
+                Xc = Xtr - Xtr.mean(axis=0)
+                Qh = orthonormal_span(Xc.T @ (Xc @ Q_ctrls[(m,l,f)]))
+                h_orth[m][f] = unit_vec(orthogonalize_subspace_vec(ah,Qh))
             cos_f.append(float(np.dot(w_raw["audio"][f], w_raw["video"][f])))
             cos_orth_f.append(float(np.dot(w_orth["audio"][f], w_orth["video"][f])))
             cos_haufe_f.append(float(np.dot(a_haufe["audio"][f], a_haufe["video"][f])))
+            cos_haufe_orth_f.append(float(h_orth["audio"][f] @ h_orth["video"][f]))
 
         stab_a = float(np.mean((w_raw["audio"] @ w_raw["audio"].T)[iu]))
         stab_v = float(np.mean((w_raw["video"] @ w_raw["video"].T)[iu]))
@@ -228,16 +256,17 @@ def main() -> None:
             "cos_raw": float(np.mean(cos_f)),
             "cos_raw_orth_confounds": float(np.mean(cos_orth_f)),
             "cos_haufe_pattern": float(np.mean(cos_haufe_f)),
+            "cos_haufe_orth_confounds": float(np.mean(cos_haufe_orth_f)),
+            **independent_reliability(np.asarray(states["audio"][:,l,:],float), np.asarray(states["video"][:,l,:],float), y, groups),
             "stability_audio": stab_a,
             "stability_video": stab_v,
-            "noise_ceiling": ceiling,
-            "noise_ceiling_orth": ceiling_orth,
+            "overlap_fold_stability_bound": ceiling,
+            "overlap_fold_stability_bound_orth": ceiling_orth,
         })
 
     results = pd.DataFrame(rows)
     y_perms = exact_group_permutations(groups, y, N_PERM, SEED)
     null_cos = np.zeros((n_states, N_PERM), dtype=np.float64)
-    null_cos_orth = np.zeros((n_states, N_PERM), dtype=np.float64)
 
     with threadpool_limits(limits=2):
         for l in tqdm(range(n_states), desc=f"Alignment FWER ({spec.key})", unit="state"):
@@ -251,23 +280,15 @@ def main() -> None:
                 Wv = normalize_cols(Wv_raw)
                 null_cos[l] += np.sum(Wa * Wv, axis=0) / N_SPLITS
 
-                Wa_o = normalize_cols(orthogonalize_subspace_cols(Wa_raw, Q_ctrls[("audio", l, f)]))
-                Wv_o = normalize_cols(orthogonalize_subspace_cols(Wv_raw, Q_ctrls[("video", l, f)]))
-                null_cos_orth[l] += np.sum(Wa_o * Wv_o, axis=0) / N_SPLITS
-
     valid = np.isfinite(results["cos_raw"].to_numpy())
-    null_max = np.nanmax(np.abs(null_cos[valid]), axis=0)
-    null_max_orth = np.nanmax(np.abs(null_cos_orth[valid]), axis=0)
+    null_max = np.nanmax(np.abs(null_cos[valid]), axis=0) if valid.any() else np.full(N_PERM,np.nan)
 
     results["p_fwer"] = [
-        (1.0 + np.sum(null_max >= abs(v))) / (N_PERM + 1.0) if np.isfinite(v) else np.nan
+        (1.0 + np.sum(null_max >= abs(v))) / (N_PERM + 1.0) if np.isfinite(v) and np.isfinite(null_max).all() else np.nan
         for v in results["cos_raw"]
     ]
-    results["p_orth_fwer"] = [
-        (1.0 + np.sum(null_max_orth >= abs(v))) / (N_PERM + 1.0) if np.isfinite(v) else np.nan
-        for v in results["cos_raw_orth_confounds"]
-    ]
-
+    # Orthogonalization is descriptive, not a conditional randomization test.
+    results["p_orth_fwer"] = np.nan
     results.to_csv(out_dir / "metrics.csv", index=False)
     np.savez(
         out_dir / "weights.npz",
@@ -285,7 +306,7 @@ def main() -> None:
     plot_df = results[results["layer"] >= 1]
     fig, ax = plt.subplots(figsize=(9, 4), dpi=200)
     ax.axhline(0, color="gray", linewidth=0.8)
-    ax.plot(plot_df["layer"], plot_df["noise_ceiling"], "--", color="#7f7f7f", label="Noise ceiling (raw)")
+    ax.plot(plot_df["layer"], plot_df["overlap_fold_stability_bound"], "--", color="#7f7f7f", label="Overlapping-fold stability (raw)")
     ax.plot(plot_df["layer"], plot_df["cos_raw"], "-o", markersize=4, label="Cosine Audio–Video (raw)")
     ax.plot(plot_df["layer"], plot_df["cos_raw_orth_confounds"], "-s", markersize=3.5, label="Cosine ortogonale a confondenti")
     sig_orth = plot_df[plot_df["p_orth_fwer"] < 0.05]
@@ -303,7 +324,7 @@ def main() -> None:
                 "model": spec.key,
                 "dataset": str(dirs["dataset_name"]),
                 "shape": list(shape),
-                "alpha_selection": "Nested GroupKFold CV",
+                "alpha_selection": "Fixed hidden_dim (label-independent permutation)",
                 "confound_columns": confound_cols,
                 "permutation_scheme": "Exact source-group stratified permutation without replacement",
                 "n_permutations": N_PERM,
@@ -312,7 +333,10 @@ def main() -> None:
         ),
         encoding="utf-8",
     )
-    best = results.loc[results["cos_raw_orth_confounds"].idxmax()]
+    valid_rows = results.dropna(subset=["cos_raw_orth_confounds"])
+    if valid_rows.empty:
+        return
+    best = valid_rows.loc[valid_rows["cos_raw_orth_confounds"].idxmax()]
     print(
         f"Picco stato {int(best['layer'])}: "
         f"cos_raw={best['cos_raw']:.4f} (p={best['p_fwer']:.5f}), "

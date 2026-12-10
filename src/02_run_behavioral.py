@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import torch
-import transformers
+from importlib.metadata import version
 from tqdm import tqdm
 
 from config import (
@@ -36,8 +36,8 @@ def summarize(results: list[dict[str, Any]], dataset_df: pd.DataFrame, out_dir: 
     df["valid"] = df["prediction"].notna()
     df["valid_on_evaluated"] = np.where(df["corrupted"], np.nan, df["valid"].astype(float))
     df["absolute_error"] = (df["prediction"] - df["numerosity"]).abs()
-    df.loc[df["corrupted"], "correct"] = np.nan
     df["correct"] = df["correct"].astype("float64")
+    df.loc[df["corrupted"], "correct"] = np.nan
 
     # Propaga in modo deterministico i metadati del dataset (source_group, stimulus_family, ecc.)
     meta_src = dataset_df.copy()
@@ -106,6 +106,8 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     data = pd.read_csv(dataset_path)
+    if dirs.get("max_pairs") is not None:
+        data = data.head(int(dirs["max_pairs"])).copy()
     if data.empty or not data["event_id"].is_unique:
         raise ValueError("Il dataset deve contenere coppie non vuote con event_id univoci.")
 
@@ -129,8 +131,9 @@ def main() -> None:
         "do_sample": False,
         "enable_thinking": spec.enable_thinking,
         "torch": str(torch.__version__),
-        "transformers": transformers.__version__,
+        "transformers": version("transformers"),
         "dataset_name": dataset_name,
+        "max_pairs": dirs.get("max_pairs"),
         "dataset_path": str(dataset_path.relative_to(ROOT).as_posix()),
         "dataset_sha256": file_sha256(dataset_path),
     }
@@ -139,7 +142,7 @@ def main() -> None:
 
     if config_path.exists():
         saved = json.loads(config_path.read_text(encoding="utf-8"))
-        for k in ("model", "prompt", "video", "max_new_tokens", "do_sample", "enable_thinking", "dataset_sha256"):
+        for k in ("model", "prompt", "video", "max_new_tokens", "do_sample", "enable_thinking", "dataset_sha256", "max_pairs"):
             if k in saved and saved.get(k) != config.get(k):
                 raise ValueError(f"Configurazione diversa su '{k}': archivia {out_dir} prima di un nuovo run.")
 
@@ -208,7 +211,8 @@ def main() -> None:
                 f.flush()
                 results.append(result)
     else:
-        config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        if not config_path.exists():
+            config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
 
     summarize(results, data, out_dir)
 

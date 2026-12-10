@@ -13,6 +13,7 @@ from config import (
     N_PERM,
     SEED,
     exact_group_permutations,
+    orthonormal_span,
     extract_source_groups,
     get_prefill_length_col,
     parse_args,
@@ -21,8 +22,8 @@ from config import (
 )
 
 EXTRINSIC_CONFOUNDS = {
-    "audio": ["audio_duration_s", "audio_log_rms", "audio_env_std"],
-    "video": ["video_duration_s", "video_motion_mean", "video_motion_std"],
+    "audio": ["audio_duration_s", "audio_log_rms", "audio_env_std", "audio_onset_rate"],
+    "video": ["video_duration_s", "video_motion_mean", "video_motion_std", "video_motion_peak_rate"],
 }
 OPTIONAL_RHYTHM_COLS = ["rhythmic_regularity", "ioi_cv"]
 
@@ -66,7 +67,7 @@ def build_pair_design(
         tok = np.log1p(merged[tok_col].to_numpy(dtype=np.float64))
         controls.extend([np.abs(tok[im] - tok[jm]), (tok[im] + tok[jm]) / 2.0])
         if has_conf:
-            for col in EXTRINSIC_CONFOUNDS[m]:
+            for col in EXTRINSIC_CONFOUNDS[m] + OPTIONAL_RHYTHM_COLS:
                 if col not in merged.columns:
                     continue
                 vals = merged[col].to_numpy(dtype=np.float64)
@@ -93,7 +94,7 @@ def residualize_columns(vecs_2d: np.ndarray, Q_d: np.ndarray) -> np.ndarray:
 
 def main() -> None:
     set_global_seed(SEED)
-    spec, dirs = parse_args("Representational Similarity Analysis (RSA) + Freedman-Lane FWER")
+    spec, dirs = parse_args("Representational Similarity Analysis (RSA), raw FWER and descriptive partial RSA")
     data_dir, out_dir = dirs["hidden"], dirs["rsa"]
     confounds_path = dirs["confounds_path"]
     require_files(
@@ -126,7 +127,7 @@ def main() -> None:
     meta.assign(source_group=groups).to_csv(out_dir / "metadata.csv", index=False)
 
     design, confound_cols = build_pair_design(meta, i, j, confounds_path)
-    Q_full, _ = np.linalg.qr(design, mode="reduced")
+    Q_full = orthonormal_span(design)
 
     def ranked(mat: np.ndarray) -> np.ndarray:
         v = mat[i, j]
@@ -143,9 +144,19 @@ def main() -> None:
         ranks["numerical"] = ranked(numerical)
         raw = {k: unit(v) for k, v in ranks.items()}
         partial = {k: unit(residual_vec(v)) for k, v in ranks.items()}
-        for a, b in [("audio", "numerical"), ("video", "numerical"), ("audio", "video")]:
+        for name, matrix in [("log_numerical", np.abs(np.log1p(y[:, None]) - np.log1p(y[None, :]))), ("categorical_numerical", (y[:, None] != y[None, :]).astype(float))]:
+            rv = ranked(matrix)
+            raw[name] = unit(rv)
+            partial[name] = unit(residual_vec(rv))
+        for a, b in [("audio", "numerical"), ("video", "numerical"), ("audio", "video"), ("audio", "log_numerical"), ("video", "log_numerical"), ("audio", "categorical_numerical"), ("video", "categorical_numerical")]:
+            # Standardized multiple regression on ranks: numerical predictor + nuisance covariates.
+            ra = residual_vec(ranks[a]) if a in ranks else np.full(len(i), np.nan)
+            rb = residual_vec(ranks[b]) if b in ranks else residual_vec(ranked(np.abs(np.log1p(y[:, None]) - np.log1p(y[None, :]))) if b == "log_numerical" else ranked((y[:, None] != y[None, :]).astype(float)))
+            den = float(rb @ rb)
+            beta = float(rb @ ra / den) if den > 1e-12 else np.nan
             rows.append({
                 "layer": layer,
+                "rank_regression_beta": beta,
                 "comparison": f"{a}-{b}",
                 "rho": float(raw[a] @ raw[b]),
                 "partial_rho": float(partial[a] @ partial[b]),
@@ -161,7 +172,7 @@ def main() -> None:
     target = y[idx]
 
     design_sub, _ = build_pair_design(sub_meta, u, v, confounds_path)
-    Q_sub, _ = np.linalg.qr(design_sub, mode="reduced")
+    Q_sub = orthonormal_span(design_sub)
 
     raw_vecs = []
     res_vecs = []
@@ -178,7 +189,7 @@ def main() -> None:
 
     M_raw = np.stack(raw_vecs)
     M_res = np.stack(res_vecs)
-    good = np.isfinite(M_raw).all(axis=1) & np.isfinite(M_res).all(axis=1)
+    good = np.isfinite(M_raw).all(axis=1)
 
     y_rk = rankdata(np.abs(target[u] - target[v]))
     obs_raw = M_raw[good] @ unit(y_rk)
@@ -197,9 +208,7 @@ def main() -> None:
     idx_perms_sub = exact_group_permutations(sub_groups, np.arange(m_sub, dtype=int), N_PERM, SEED + 1)
 
     null_max_raw = np.empty(N_PERM)
-    null_max_partial = np.empty(N_PERM)
     null_max_av_raw = np.empty(N_PERM)
-    null_max_av_res = np.empty(N_PERM)
 
     with threadpool_limits(limits=2):
         for start in range(0, N_PERM, 100):
@@ -210,51 +219,43 @@ def main() -> None:
             rY_raw_unit = (rY - rY.mean(axis=0, keepdims=True)) / np.linalg.norm(
                 rY - rY.mean(axis=0, keepdims=True), axis=0, keepdims=True
             )
-            rY_res_unit = residualize_columns(rY, Q_sub)
-
-            null_max_raw[start : start + bsz] = np.abs(M_raw[good] @ rY_raw_unit).max(axis=0)
-            null_max_partial[start : start + bsz] = np.abs(M_res[good] @ rY_res_unit).max(axis=0)
+            null_max_raw[start : start + bsz] = np.abs(M_raw[good] @ rY_raw_unit).max(axis=0) if good.any() else np.nan
 
             av_batch_raw = np.zeros((layers, bsz))
-            av_batch_res = np.zeros((layers, bsz))
             for b in range(bsz):
                 p_idx = idx_perms_sub[:, start + b]
                 pu, pv = p_idx[u], p_idx[v]
-                design_perm, _ = build_pair_design(sub_meta, u, v, confounds_path, video_perm_idx=p_idx)
-                Q_perm, _ = np.linalg.qr(design_perm, mode="reduced")
                 for l in range(layers):
-                    if not (np.isfinite(av_raw_obs[l]) and np.isfinite(av_res_obs[l])):
+                    if not np.isfinite(av_raw_obs[l]):
                         continue
                     v_perm = rdms["video"][l][idx[pu], idx[pv]]
                     rk_p = rankdata(v_perm)
-                    va_res_p = residualize_columns(rankdata(rdms["audio"][l][idx[u], idx[v]])[:, None], Q_perm)[:, 0]
-                    vv_res_p = residualize_columns(rk_p[:, None], Q_perm)[:, 0]
                     av_batch_raw[l, b] = abs(M_raw[l] @ unit(rk_p))
-                    av_batch_res[l, b] = abs(va_res_p @ vv_res_p)
             null_max_av_raw[start : start + bsz] = np.nanmax(av_batch_raw, axis=0)
-            null_max_av_res[start : start + bsz] = np.nanmax(av_batch_res, axis=0)
 
     tests = pd.DataFrame([(m, l) for m in MODALITIES for l in range(layers)], columns=["modality", "layer"])
     tests.loc[good, "rho_subset"] = obs_raw
     tests.loc[good, "partial_rho_subset"] = obs_partial
-    tests.loc[good, "p_fwer"] = (1.0 + (null_max_raw[:, None] >= np.abs(obs_raw)).sum(axis=0)) / (N_PERM + 1.0)
-    tests.loc[good, "p_partial_fwer"] = (1.0 + (null_max_partial[:, None] >= np.abs(obs_partial)).sum(axis=0)) / (N_PERM + 1.0)
+    tests.loc[good, "p_fwer"] = (1.0 + (null_max_raw[:, None] >= np.abs(obs_raw)).sum(axis=0)) / (N_PERM + 1.0) if np.isfinite(null_max_raw).all() else np.nan
+    tests["p_partial_fwer"] = np.nan
 
     av_tests = pd.DataFrame({
         "modality": "audio-video",
         "layer": np.arange(layers),
         "rho_subset": av_raw_obs,
         "partial_rho_subset": av_res_obs,
-        "p_fwer": [(1.0 + np.sum(null_max_av_raw >= abs(val))) / (N_PERM + 1.0) if np.isfinite(val) else np.nan for val in av_raw_obs],
-        "p_partial_fwer": [(1.0 + np.sum(null_max_av_res >= abs(val))) / (N_PERM + 1.0) if np.isfinite(val) else np.nan for val in av_res_obs],
+        "p_fwer": [(1.0 + np.sum(null_max_av_raw >= abs(val))) / (N_PERM + 1.0) if np.isfinite(val) and np.isfinite(null_max_av_raw).all() else np.nan for val in av_raw_obs],
+        "p_partial_fwer": np.nan,
     })
     all_tests = pd.concat([tests, av_tests], ignore_index=True)
+    # Raw null only. A conditional RDM null must preserve nuisance structure; not validated.
+    all_tests["p_partial_fwer"] = np.nan
     all_tests.to_csv(out_dir / "permutation.csv", index=False)
     sub_meta.to_csv(out_dir / "permutation_subset.csv", index=False)
 
     all_tests["comparison"] = all_tests["modality"].replace({"audio": "audio-numerical", "video": "video-numerical"})
     results = results.merge(
-        all_tests[["comparison", "layer", "p_fwer", "p_partial_fwer"]],
+        all_tests[["comparison", "layer", "rho_subset", "partial_rho_subset", "p_fwer", "p_partial_fwer"]],
         on=["comparison", "layer"],
         how="left",
     )
@@ -276,14 +277,17 @@ def main() -> None:
                 "shape": list(shape),
                 "n_source_groups": int(groups.nunique()),
                 "confound_columns": confound_cols,
-                "permutation_method": "Freedman-Lane exact group-subset permutation",
+                "permutation_method": "Raw group-subset label/index shuffle; partial RSA descriptive only",
+                "p_values_apply_to": "rho_subset, not full-sample rho",
                 "n_permutations": N_PERM,
             },
             indent=2,
         ),
         encoding="utf-8",
     )
-    print(results.loc[results.groupby("comparison").partial_rho.idxmax()].to_string(index=False))
+    finite = results.dropna(subset=["partial_rho"])
+    if not finite.empty:
+        print(finite.loc[finite.groupby("comparison").partial_rho.idxmax()].to_string(index=False))
 
 
 if __name__ == "__main__":

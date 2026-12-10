@@ -13,7 +13,7 @@ fi
 usage() {
     cat <<EOF
 Uso:
-  ./run.sh -<modello> [--dataset <extremcount|synthetic>] [--from <02..08>] [--skip-steering] [--with-patching]
+  ./run.sh -<modello> [--dataset <extremcount|synthetic>] [--from <02..08>] [--to <02..08>] [--run-name NAME] [--max-pairs N] [--skip-steering] [--with-patching]
   ./run.sh --prepare-only --dataset <extremcount|synthetic>
   ./run.sh --cross-model [--dataset <extremcount|synthetic>]
 
@@ -28,6 +28,9 @@ Modelli supportati:
 Opzioni:
   --dataset <name>   Dataset: extremcount (default) | synthetic
   --from <02..08>    Riprende dal passo indicato (default: 02)
+  --to <02..08>      Termina dopo lo step indicato
+  --run-name NAME    Directory separata per il run
+  --max-pairs N      Limite per smoke test (richiede --run-name)
   --skip-steering    Salta lo step 07_causal_steering.py
   --with-patching    Include lo step 08_activation_patching.py (disattivo di default per costo GPU)
   --prepare-only     Prepara solo dataset e confondenti (01 + 01b oppure 09)
@@ -44,6 +47,9 @@ fi
 RAW_ARG=""
 DATASET="extremcount"
 START_STEP="02"
+END_STEP="08"
+CUSTOM_RUN=""
+MAX_PAIRS=""
 SKIP_STEERING=0
 WITH_PATCHING=0
 PREPARE_ONLY=0
@@ -59,6 +65,12 @@ while [[ $# -gt 0 ]]; do
             START_STEP="$2"
             shift 2
             ;;
+        --to)
+            END_STEP="$2"; shift 2 ;;
+        --run-name)
+            CUSTOM_RUN="$2"; shift 2 ;;
+        --max-pairs)
+            MAX_PAIRS="$2"; shift 2 ;;
         --skip-steering)
             SKIP_STEERING=1
             shift
@@ -102,6 +114,15 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ ! "$START_STEP" =~ ^0[2-8]$ || ! "$END_STEP" =~ ^0[2-8]$ || "$START_STEP" > "$END_STEP" ]]; then
+    echo "Intervallo step non valido" >&2; exit 1
+fi
+if [[ "$START_STEP" == "08" ]]; then WITH_PATCHING=1; fi
+if [[ "$START_STEP" == "07" && "$SKIP_STEERING" == 1 ]]; then echo "Step 07 richiesto ma escluso" >&2; exit 1; fi
+if [[ -n "$MAX_PAIRS" && ( -z "$CUSTOM_RUN" || ! "$MAX_PAIRS" =~ ^[1-9][0-9]*$ ) ]]; then
+    echo "--max-pairs richiede --run-name separato e un intero positivo" >&2; exit 1
+fi
+
 prepare_dataset() {
     if [[ "$DATASET" == "extremcount" ]]; then
         if [[ ! -f "$ROOT_DIR/data/dataset/count_pairs.csv" ]]; then
@@ -113,7 +134,7 @@ prepare_dataset() {
             "$PYTHON" "$ROOT_DIR/src/01b_extract_confounds.py"
         fi
     elif [[ "$DATASET" == "synthetic" ]]; then
-        if [[ ! -f "$ROOT_DIR/data/synthetic/synthetic_count_pairs.csv" ]]; then
+        if [[ ! -s "$ROOT_DIR/data/synthetic/synthetic_count_pairs.csv" || ! -s "$ROOT_DIR/data/synthetic/synthetic_confounds.csv" || ! -s "$ROOT_DIR/data/synthetic/synthetic_manifest.json" ]] || ! "$PYTHON" -c 'import json,sys; sys.exit(1 if json.load(open(sys.argv[1])).get("dry_run_metadata") else 0)' "$ROOT_DIR/data/synthetic/synthetic_manifest.json"; then
             echo "=== [09] Costruzione dataset sintetico controllato ==="
             "$PYTHON" "$ROOT_DIR/src/09_build_synthetic_dataset.py"
         fi
@@ -167,7 +188,8 @@ case "$MODEL_NORM" in
         ;;
 esac
 
-OUT_FOLDER="${RUN_NAME:-$MODEL_KEY}"
+if [[ -n "$CUSTOM_RUN" ]]; then RUN_NAME="$CUSTOM_RUN"; fi
+OUT_FOLDER="${RUN_NAME:-$(basename "$MODEL_KEY" | tr '[:upper:]' '[:lower:]')}"
 if [[ "$DATASET" == "synthetic" ]]; then
     OUT_DIR="$ROOT_DIR/output/synthetic/$OUT_FOLDER"
 else
@@ -193,6 +215,8 @@ if [[ -n "$RUN_NAME" ]]; then
     EXTRA_ARGS+=(--run-name "$RUN_NAME")
 fi
 
+if [[ -n "$MAX_PAIRS" ]]; then EXTRA_ARGS+=(--max-pairs "$MAX_PAIRS"); fi
+
 echo "============================================================" | tee -a "$LOG_FILE"
 echo "Avvio esperimento | model=$MODEL_KEY | dataset=$DATASET | output=$OUT_DIR" | tee -a "$LOG_FILE"
 echo "Data: $(date '+%Y-%m-%d %H:%M:%S')" | tee -a "$LOG_FILE"
@@ -201,6 +225,7 @@ echo "============================================================" | tee -a "$L
 STARTED=0
 for step in "${STEPS[@]}"; do
     STEP_NUM="${step%%_*}"
+    if [[ "$STEP_NUM" > "$END_STEP" ]]; then break; fi
     if [[ "$STEP_NUM" == "$START_STEP" || "$STARTED" -eq 1 ]]; then
         STARTED=1
         if [[ "$STEP_NUM" == "07" && "$SKIP_STEERING" -eq 1 ]]; then

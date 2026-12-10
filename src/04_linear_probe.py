@@ -18,6 +18,7 @@ from config import (
     RIDGE_ALPHA_GRID,
     SEED,
     exact_group_permutations,
+    family_holdout_splits,
     extract_source_groups,
     get_prefill_length_col,
     parse_args,
@@ -26,8 +27,8 @@ from config import (
 )
 
 EXTRINSIC_CONFOUNDS = {
-    "audio": ["audio_duration_s", "audio_log_rms", "audio_env_std"],
-    "video": ["video_duration_s", "video_motion_mean", "video_motion_std"],
+    "audio": ["audio_duration_s", "audio_log_rms", "audio_env_std", "audio_onset_rate"],
+    "video": ["video_duration_s", "video_motion_mean", "video_motion_std", "video_motion_peak_rate"],
 }
 OPTIONAL_RHYTHM_COLS = ["rhythmic_regularity", "ioi_cv"]
 
@@ -176,7 +177,8 @@ def cluster_bootstrap_ci(
                 rhos[b] = spearmanr(yb, pb).statistic
                 if ref_pred is not None and np.ptp(ref_pred[idx]) > 1e-12:
                     delta_rhos[b] = rhos[b] - spearmanr(yb, ref_pred[idx]).statistic
-                    delta_r2s[b] = r2_b - r2_score(yb, ref_pred[idx])
+            if ref_pred is not None:
+                delta_r2s[b] = r2_b - r2_score(yb, ref_pred[idx])
 
     out = {
         "spearman_ci_low": float(np.nanpercentile(rhos, 2.5)),
@@ -231,16 +233,21 @@ def evaluate_cv_scheme(
 ) -> tuple[list[dict], list[pd.DataFrame], np.ndarray]:
     n_samples, n_states, _ = states["audio"].shape
     g_arr = groups.to_numpy()
-    fold_id = np.empty(n_samples, dtype=int)
+    fold_id = np.full(n_samples, -1, dtype=int)
+    for train, test in splits:
+        if set(g_arr[train]) & set(g_arr[test]):
+            raise ValueError("Source-group leakage")
     for fold, (_, test) in enumerate(splits):
+        if (fold_id[test] >= 0).any():
+            raise ValueError("Test fold sovrapposti")
         fold_id[test] = fold
+    if (fold_id < 0).any():
+        raise ValueError("Campioni non assegnati a test fold")
 
     rows: list[dict] = []
     predictions: list[pd.DataFrame] = []
     confound_preds: dict[str, np.ndarray] = {}
     confound_train_preds: dict[str, list[np.ndarray]] = {m: [] for m in MODALITIES}
-    confound_H_test: dict[str, list[np.ndarray]] = {m: [] for m in MODALITIES}
-    confound_H_train: dict[str, list[np.ndarray]] = {m: [] for m in MODALITIES}
     confound_alphas: dict[str, list[float]] = {m: [] for m in MODALITIES}
 
     def save(
@@ -285,7 +292,7 @@ def evaluate_cv_scheme(
         )
 
     for name, stat in [("median", np.median), ("mean", np.mean)]:
-        pred = np.empty_like(y)
+        pred = np.full_like(y, np.nan)
         for train, test in splits:
             pred[test] = stat(y[train])
         save(-1, "none", "both", pred, name)
@@ -293,7 +300,7 @@ def evaluate_cv_scheme(
     for m in MODALITIES:
         tok_col = get_prefill_length_col(meta, m)
         xt = np.log1p(meta[[tok_col]].to_numpy(dtype=np.float64))
-        pred_tok = np.empty_like(y)
+        pred_tok = np.full_like(y, np.nan)
         tok_alphas = []
         for train, test in splits:
             a_tok = select_alpha_nested_cv(xt[train], y[train], g_arr[train], alpha_grid_conf)
@@ -306,7 +313,7 @@ def evaluate_cv_scheme(
 
     for m in MODALITIES:
         xc = conf_mats[m]
-        pred_c = np.empty_like(y)
+        pred_c = np.full_like(y, np.nan)
         for train, test in splits:
             a_c = select_alpha_nested_cv(xc[train], y[train], g_arr[train], alpha_grid_conf)
             confound_alphas[m].append(a_c)
@@ -317,8 +324,6 @@ def evaluate_cv_scheme(
             yc_tr = y[train] - y_tr_mean
             pred_c[test] = y_tr_mean + H_te @ yc_tr
             confound_train_preds[m].append(y_tr_mean + H_tr @ yc_tr)
-            confound_H_test[m].append(H_te)
-            confound_H_train[m].append(H_tr)
         confound_preds[m] = pred_c
         save(-1, m, m, pred_c, "confounds", selected_alpha=float(np.median(confound_alphas[m])))
 
@@ -330,27 +335,13 @@ def evaluate_cv_scheme(
             for src in MODALITIES
             for tgt in MODALITIES
         }
-        null_delta_r2 = {m: np.full((n_states, N_PERM), np.nan, dtype=np.float64) for m in MODALITIES}
-        conf_perm_oof: dict[str, np.ndarray] = {m: np.empty((n_samples, N_PERM), dtype=np.float64) for m in MODALITIES}
-        conf_perm_res_tr: dict[str, list[np.ndarray]] = {m: [] for m in MODALITIES}
-        for m in MODALITIES:
-            for f_idx, (train, test) in enumerate(splits):
-                yp_tr_mean = y_perms[train].mean(axis=0, keepdims=True)
-                ycp_tr = y_perms[train] - yp_tr_mean
-                conf_perm_oof[m][test] = yp_tr_mean + confound_H_test[m][f_idx] @ ycp_tr
-                yhat_tr_perm = yp_tr_mean + confound_H_train[m][f_idx] @ ycp_tr
-                conf_perm_res_tr[m].append(y_perms[train] - yhat_tr_perm)
-        conf_perm_r2 = {
-            m: np.array([r2_score(y_perms[:, b], conf_perm_oof[m][:, b]) for b in range(N_PERM)], dtype=np.float64)
-            for m in MODALITIES
-        }
 
     for layer in tqdm(range(n_states), desc=f"Probe [{cv_scheme}] ({spec_key})", unit="state"):
         x = {m: np.asarray(states[m][:, layer, :], dtype=np.float64) for m in MODALITIES}
-        pred_oof = {(src, tgt): np.empty_like(y) for src in MODALITIES for tgt in MODALITIES}
-        pred_oof_tgt_z = {(src, tgt): np.empty_like(y) for src in MODALITIES for tgt in MODALITIES if src != tgt}
-        pred_resid_oof = {(src, tgt): np.empty_like(y) for src in MODALITIES for tgt in MODALITIES}
-        pred_comb_oof = {m: np.empty_like(y) for m in MODALITIES}
+        pred_oof = {(src, tgt): np.full_like(y, np.nan) for src in MODALITIES for tgt in MODALITIES}
+        pred_oof_tgt_z = {(src, tgt): np.full_like(y, np.nan) for src in MODALITIES for tgt in MODALITIES if src != tgt}
+        pred_resid_oof = {(src, tgt): np.full_like(y, np.nan) for src in MODALITIES for tgt in MODALITIES}
+        pred_comb_oof = {m: np.full_like(y, np.nan) for m in MODALITIES}
 
         if run_permutations:
             pred_perm_oof = {
@@ -358,7 +349,6 @@ def evaluate_cv_scheme(
                 for src in MODALITIES
                 for tgt in MODALITIES
             }
-            pred_comb_perm_oof = {m: np.empty((n_samples, N_PERM), dtype=np.float64) for m in MODALITIES}
 
         chosen_alphas: dict[str, list[float]] = {m: [] for m in MODALITIES}
 
@@ -379,17 +369,12 @@ def evaluate_cv_scheme(
             Xs_te_own = {m: scalers[m].transform(x[m][test]) for m in MODALITIES}
 
             for src in MODALITIES:
-                alpha_opt = select_alpha_nested_cv(x[src][train], y[train], g_arr[train], alpha_grid_hidden)
+                alpha_opt = float(x[src].shape[1]) if run_permutations else select_alpha_nested_cv(x[src][train], y[train], g_arr[train], alpha_grid_hidden)
                 chosen_alphas[src].append(alpha_opt)
 
                 res_tr = y[train] - confound_train_preds[src][f_idx]
                 res_tr_mean = float(res_tr.mean())
                 resc_tr = res_tr - res_tr_mean
-
-                if run_permutations:
-                    res_perm_tr = conf_perm_res_tr[src][f_idx]
-                    res_perm_mean = res_perm_tr.mean(axis=0, keepdims=True)
-                    resc_perm_tr = res_perm_tr - res_perm_mean
 
                 for tgt in MODALITIES:
                     H = fit_ridge_hat_operator(Xs_tr[src], Xs_te_by_src[(src, tgt)], alpha_opt)
@@ -405,10 +390,6 @@ def evaluate_cv_scheme(
 
                     if src == tgt:
                         pred_comb_oof[src][test] = confound_preds[src][test] + pred_resid_oof[(src, src)][test]
-                        if run_permutations:
-                            pred_comb_perm_oof[src][test] = (
-                                conf_perm_oof[src][test] + res_perm_mean + H @ resc_perm_tr
-                            )
 
         for src in MODALITIES:
             a_med = float(np.median(chosen_alphas[src]))
@@ -438,12 +419,6 @@ def evaluate_cv_scheme(
                     null_rhos[(src, tgt)][layer] = np.sum(U_y_perms * U_p, axis=0)
 
             save(layer, src, src, pred_comb_oof[src], "combined", ref_pred=confound_preds[src], selected_alpha=a_med)
-            if run_permutations:
-                comb_perm_r2 = np.array(
-                    [r2_score(y_perms[:, b], pred_comb_perm_oof[src][:, b]) for b in range(N_PERM)],
-                    dtype=np.float64,
-                )
-                null_delta_r2[src][layer] = comb_perm_r2 - conf_perm_r2[src]
 
     if run_permutations:
         global_null_max = np.nanmax(
@@ -455,22 +430,16 @@ def evaluate_cv_scheme(
             for s in MODALITIES
             for t in MODALITIES
         }
-        inc_null_max = {m: np.nanmax(null_delta_r2[m], axis=0) for m in MODALITIES}
 
         for idx_row, r in enumerate(rows):
             if r["kind"] == "hidden_state":
                 s, t, l = r["train"], r["test"], int(r["layer"])
                 obs = abs(r["spearman"])
-                if np.isfinite(obs):
+                if np.isfinite(obs) and np.isfinite(null_rhos[(s,t)][l]).all():
                     rows[idx_row]["p_raw"] = (1.0 + np.sum(np.abs(null_rhos[(s, t)][l]) >= obs)) / (N_PERM + 1.0)
                     rows[idx_row]["p_fwer_cond"] = (1.0 + np.sum(cond_null_max[(s, t)] >= obs)) / (N_PERM + 1.0)
-                    rows[idx_row]["p_fwer_global"] = (1.0 + np.sum(global_null_max >= obs)) / (N_PERM + 1.0)
-            elif r["kind"] == "combined":
-                m, l = r["train"], int(r["layer"])
-                obs_dr2 = r["delta_r2_vs_confounds"]
-                if np.isfinite(obs_dr2):
-                    rows[idx_row]["p_raw"] = (1.0 + np.sum(null_delta_r2[m][l] >= obs_dr2)) / (N_PERM + 1.0)
-                    rows[idx_row]["p_increment_fwer"] = (1.0 + np.sum(inc_null_max[m] >= obs_dr2)) / (N_PERM + 1.0)
+                    rows[idx_row]["p_fwer_global"] = (1.0 + np.sum(global_null_max >= obs)) / (N_PERM + 1.0) if np.isfinite(global_null_max).all() else np.nan
+            # Incremento condizionale: solo descrittivo; il label shuffle non testa H0|C.
 
     return rows, predictions, fold_id
 
@@ -532,14 +501,14 @@ def main() -> None:
         if has_family_folds:
             fam_groups = meta["family_split_fold"].astype(str)
             n_fam_splits = int(fam_groups.nunique())
-            fam_splits = list(GroupKFold(n_splits=n_fam_splits).split(meta, y, fam_groups))
+            fam_splits = list(family_holdout_splits(meta, groups))
             rows_fam, preds_fam, _ = evaluate_cv_scheme(
                 "leave_one_family_out",
                 fam_splits,
                 meta,
                 states,
                 y,
-                fam_groups,
+                groups,
                 conf_mats,
                 alpha_grid_hidden,
                 alpha_grid_conf,
@@ -561,7 +530,8 @@ def main() -> None:
                 "n_source_groups": int(groups.nunique()),
                 "n_splits": N_SPLITS,
                 "cv_schemes": sorted(metrics["cv_scheme"].unique().tolist()),
-                "alpha_selection": "Nested GroupKFold CV (inner <= 4 splits) with per-fold median imputation",
+                "alpha_selection": "Primary hidden probes: fixed hidden_dim, independent of labels; nested CV descriptive family holdout and confound baseline",
+                "conditional_inference": "descriptive only; p_increment_fwer intentionally missing",
                 "alpha_grid_hidden": [float(a) for a in alpha_grid_hidden],
                 "alpha_grid_confounds": [float(a) for a in alpha_grid_conf],
                 "confound_columns": confound_cols,

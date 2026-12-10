@@ -216,6 +216,7 @@ def parse_args(description: str) -> tuple[ModelSpec, dict[str, Path]]:
         default=None,
         help="Nome sottocartella in output/ (es. 'pilota'; per synthetic va in output/synthetic/<run-name>)",
     )
+    parser.add_argument("--max-pairs", type=int, default=None, help="Limite per smoke test (solo step 02)")
     parser.add_argument(
         "--dataset",
         default="extremcount",
@@ -225,6 +226,10 @@ def parse_args(description: str) -> tuple[ModelSpec, dict[str, Path]]:
     args = parser.parse_args()
     spec = resolve_model(args.model)
     dirs = get_run_dirs(spec, args.run_name, dataset_name=args.dataset)
+    if args.max_pairs is not None:
+        if args.max_pairs < 1 or not args.run_name:
+            parser.error("--max-pairs richiede un valore positivo e --run-name separato")
+    dirs["max_pairs"] = args.max_pairs
     return spec, dirs
 
 
@@ -274,7 +279,7 @@ def require_files(
                 )
         for p in paths:
             if p.suffix == ".csv" and "synthetic" in p.name:
-                df = pd.read_csv(p, nrows=5)
+                df = pd.read_csv(p)
                 for col in ("audio_path", "video_path"):
                     if col in df.columns:
                         sample_media = [ROOT / str(rel) for rel in df[col].dropna()]
@@ -350,3 +355,24 @@ def exact_group_permutations(groups: pd.Series, y: np.ndarray, n_perm: int, seed
 
 def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def orthonormal_span(matrix: np.ndarray) -> np.ndarray:
+    """Base SVD a rango effettivo; non introduce direzioni arbitrarie per colonne nulle."""
+    mat = np.asarray(matrix, dtype=np.float64)
+    if not np.isfinite(mat).all():
+        raise ValueError("Base non finita")
+    u, s, _ = np.linalg.svd(mat, full_matrices=False)
+    tol = max(mat.shape) * np.finfo(float).eps * (s[0] if len(s) else 0.0)
+    return u[:, s > tol]
+
+
+def family_holdout_splits(meta: pd.DataFrame, groups: pd.Series):
+    families = meta["family_split_fold"].to_numpy()
+    g = groups.to_numpy()
+    for fam in np.unique(families):
+        test = np.flatnonzero(families == fam)
+        train = np.flatnonzero((families != fam) & ~np.isin(g, g[test]))
+        if len(np.unique(g[train])) < 2 or not len(test):
+            raise ValueError(f"Family fold {fam}: gruppi indipendenti insufficienti")
+        yield train, test

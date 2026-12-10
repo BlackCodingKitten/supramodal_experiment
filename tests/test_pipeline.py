@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 # Garantisce che src/ sia sempre risolto indipendentemente dalla directory di lancio di pytest
-SRC_DIR = Path(__file__).resolve().parents[1]
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
@@ -267,8 +267,9 @@ def test_15_hook_vs_output_hidden_states_and_position_inspection():
 
             return Out()
 
-    class DummyInputs:
+    class DummyInputs(dict):
         def __init__(self, ids):
+            super().__init__(input_ids=ids)
             self.input_ids = ids
 
     class DummyTokenizer:
@@ -290,3 +291,82 @@ def test_15_hook_vs_output_hidden_states_and_position_inspection():
     diag = modeling.verify_hook_hidden_state_alignment(dummy_model, dummy_inputs, dummy_model.layers)
     assert diag["intermediate_aligned"] is True
     assert diag["max_abs_diff_intermediate_blocks"] < 1e-6
+
+def test_family_holdout_purges_shared_sources():
+    meta = pd.DataFrame({'family_split_fold':[0,1,0,1,2,2,3,3], 'source_group':['shared','shared','a','b','c','d','e','f']})
+    g = config.extract_source_groups(meta)
+    splits = list(config.family_holdout_splits(meta,g))
+    assert len(splits)==4
+    for tr,te in splits:
+        assert not set(g.iloc[tr]) & set(g.iloc[te])
+        assert not set(meta.family_split_fold.iloc[tr]) & set(meta.family_split_fold.iloc[te])
+    np.testing.assert_array_equal(np.sort(np.concatenate([te for _,te in splits])),np.arange(len(meta)))
+
+
+def test_rank_aware_basis():
+    A = np.array([[1.,2.,0.],[2.,4.,0.],[3.,6.,0.]])
+    Q = config.orthonormal_span(A)
+    assert Q.shape == (3,1)
+    np.testing.assert_allclose(Q @ Q.T @ A, A)
+    assert config.orthonormal_span(np.zeros((3,2))).shape == (3,0)
+
+
+def test_original_jsonl_loader(tmp_path, monkeypatch):
+    build = importlib.import_module('01_build_dataset')
+    monkeypatch.setattr(build,'ROOT',tmp_path)
+    ann=tmp_path/'annotations'; ann.mkdir()
+    media=tmp_path/'media'; media.mkdir()
+    for mod,ext in [('audio','wav'),('video','mp4')]:
+        (media/f'clip.{ext}').touch()
+        sample={'subtask':'04_temporal/count','conditions':{'input':f'Data/clip.{ext}'},'options':[{'input':'three times'}],'correct_answer':0}
+        (ann/f'{mod}_text.jsonl').write_text(json.dumps(sample)+'\n')
+    df=build.build_dataset(ann,media,tmp_path/'pairs.csv')
+    assert df.numerosity.tolist()==[3]
+    assert df.event_id.tolist()==['Data/clip']
+
+
+def test_synthetic_metadata_no_family_leak(tmp_path, monkeypatch):
+    monkeypatch.setattr(synth_mod,'SYNTH_DATASET_DIR',tmp_path)
+    for attr,name in [('SYNTH_DATASET_PATH','pairs.csv'),('SYNTH_CONFOUNDS_PATH','conf.csv'),('SYNTH_MANIFEST_PATH','manifest.json')]:
+        monkeypatch.setattr(synth_mod,attr,tmp_path/name)
+    df,_=synth_mod.build_synthetic_dataset(dry_run_metadata=True)
+    assert df.event_id.is_unique and df.sampling_preserves_count.all()
+    g=config.extract_source_groups(df)
+    for tr,te in config.family_holdout_splits(df,g):
+        assert not set(g.iloc[tr]) & set(g.iloc[te])
+    assert json.loads((tmp_path/'manifest.json').read_text())['dry_run_metadata'] is True
+
+
+def test_offline_analysis_integration(tmp_path, monkeypatch):
+    rng=np.random.default_rng(42)
+    n=20; layers=3; d=8
+    spec=config.MODELS['wemm-2b']
+    monkeypatch.setattr(config,'OUT_BASE',tmp_path/'output')
+    monkeypatch.setattr(cross_mod,'CROSS_MODEL_DIR',tmp_path/'cross')
+    dirs=config.get_run_dirs(spec)
+    dirs['confounds_path']=tmp_path/'conf.csv'
+    h=dirs['hidden']; h.mkdir(parents=True)
+    y=np.tile(np.arange(2,7),4).astype(float)
+    meta=pd.DataFrame({'event_id':[f'ev{i}' for i in range(n)], 'source_group':[f'g{i}' for i in range(n)], 'numerosity':y, 'audio_tokens':rng.integers(10,30,n),'video_tokens':rng.integers(15,40,n)})
+    meta.to_csv(h/'metadata.csv',index=False)
+    for mod in config.MODALITIES:
+        X=rng.normal(size=(n,layers,d))
+        X[:,1:,0]+=y[:,None]
+        np.save(h/f'{mod}.npy',X)
+    (h/'config.json').write_text(json.dumps({'shape':[n,layers,d]}))
+    pd.DataFrame({'event_id':meta.event_id,'audio_duration_s':rng.uniform(2,6,n),'video_duration_s':rng.uniform(2,6,n)}).to_csv(dirs['confounds_path'],index=False)
+    for m in [probe_mod,rsa_mod,align_mod]:
+        monkeypatch.setattr(m,'parse_args',lambda _:(spec,dirs))
+        monkeypatch.setattr(m,'N_PERM',12)
+        if hasattr(m,'N_BOOT'): monkeypatch.setattr(m,'N_BOOT',12)
+        m.main()
+    p=pd.read_csv(dirs['probe']/'metrics.csv')
+    assert {'hidden_state','combined','residualized_hidden'}<=set(p.kind)
+    assert p.loc[p.kind=='combined','p_increment_fwer'].isna().all()
+    r=pd.read_csv(dirs['rsa']/'metrics.csv')
+    assert r.p_partial_fwer.isna().all() and 'rho_subset' in r
+    a=pd.read_csv(dirs['alignment']/'metrics.csv')
+    assert a.p_orth_fwer.isna().all()
+    assert 'independent_split_cos' in a
+    result=cross_mod.run_cross_model_analysis(model_keys=['wemm-2b'])
+    assert len(result)==1

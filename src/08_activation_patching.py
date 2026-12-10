@@ -23,11 +23,12 @@ from config import (
     ROOT,
     SEED,
     extract_source_groups,
+    orthonormal_span,
     parse_args,
     require_files,
     set_global_seed,
 )
-from modeling import find_decoder_layers, inspect_sequence_positions, load_model_and_processor, prepare_inputs
+from modeling import require_causal_alignment, find_decoder_layers, inspect_sequence_positions, load_model_and_processor, prepare_inputs
 
 _probe_mod = importlib.import_module("04_linear_probe")
 select_alpha_nested_cv = _probe_mod.select_alpha_nested_cv
@@ -61,9 +62,9 @@ def fit_position_subspace_basis(
         / np.where(reg_v.named_steps["standardscaler"].scale_ > 1e-12, reg_v.named_steps["standardscaler"].scale_, 1.0)
     )
 
-    U_num, R = np.linalg.qr(np.column_stack([wa, wv]), mode="reduced")
-    rank = int(np.sum(np.abs(np.diag(R)) > 1e-8))
-    U_num = U_num[:, : max(rank, 1)]
+    U_num = orthonormal_span(np.column_stack([wa, wv]))
+    if U_num.shape[1] == 0:
+        raise ValueError("Sottospazio numerico degenere")
 
     rng = np.random.default_rng(SEED + U_num.shape[1])
     rand_mat = rng.standard_normal((X_aud_tr.shape[1], U_num.shape[1]))
@@ -107,7 +108,9 @@ def capture_donor_activations(
             def hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
                 h = out[0] if isinstance(out, tuple) else out
                 if isinstance(h, torch.Tensor) and h.ndim == 3 and h.shape[1] > 1:
-                    pos = min(token_idx, h.shape[1] - 1)
+                    pos = token_idx
+                    if not -h.shape[1] <= pos < h.shape[1]:
+                        raise IndexError("Posizione hook non valida")
                     captured[block_i] = h[0, pos].detach().clone().cpu()
             return hook
         handles.append(decoder_layers[b_idx].register_forward_hook(make_hook(b_idx)))
@@ -128,19 +131,21 @@ def run_subspace_patch(
     decoder_block: nn.Module,
     token_idx: int,
     donor_vec_cpu: torch.Tensor,
-    U_basis_np: np.ndarray,
+    U_basis_np: np.ndarray | None,
     digit_tokens: dict[int, int],
 ) -> float:
-    U_cpu = torch.from_numpy(U_basis_np).float()
+    U_cpu = torch.from_numpy(U_basis_np).float() if U_basis_np is not None else None
 
     def hook_fn(_mod: nn.Module, _inp: Any, out: Any) -> Any:
         h = out[0] if isinstance(out, tuple) else out
         if isinstance(h, torch.Tensor) and h.ndim == 3 and h.shape[1] > 1:
-            pos = min(token_idx, h.shape[1] - 1)
+            pos = token_idx
+            if not -h.shape[1] <= pos < h.shape[1]:
+                raise IndexError("Posizione hook non valida")
             patched = h.clone()
             rec_vec = patched[0, pos].float().cpu()
             don_vec = donor_vec_cpu.float()
-            delta_sub = U_cpu @ (U_cpu.T @ (don_vec - rec_vec))
+            delta_sub = U_cpu @ (U_cpu.T @ (don_vec - rec_vec)) if U_cpu is not None else don_vec - rec_vec
             patched[0, pos] = patched[0, pos] + delta_sub.to(device=patched.device, dtype=patched.dtype)
             return (patched, *out[1:]) if isinstance(out, tuple) else patched
         return out
@@ -199,7 +204,7 @@ def main() -> None:
                 if h_cfg.get("has_post_media_positions") and "post_media_prompt" in z and np.isfinite(z["post_media_prompt"]).all():
                     pos_states.setdefault("post_media_prompt", {})[m] = np.asarray(z["post_media_prompt"], dtype=np.float64)
 
-    valid_positions = [p for p in ("media_end", "post_media_prompt", "last_prefill") if p in pos_states and len(pos_states[p]) == 2]
+    valid_positions = ["last_prefill"]  # altre posizioni richiedono mapping specifico verificato sul modello
     y = meta["numerosity"].to_numpy(dtype=np.float64)
     groups = extract_source_groups(meta)
     g_arr = groups.to_numpy()
@@ -207,7 +212,7 @@ def main() -> None:
     alpha_grid = np.unique(np.append(RIDGE_ALPHA_GRID, float(hidden_dim)))
 
     n_blocks = n_states - 1
-    candidate_blocks = sorted(set(np.linspace(0, n_blocks - 1, min(8, n_blocks), dtype=int).tolist()))
+    candidate_blocks = sorted(set(np.linspace(0, n_blocks - 2, min(8, n_blocks - 1), dtype=int).tolist()))
 
     subspaces: dict[tuple[str, int, int], tuple[np.ndarray, np.ndarray]] = {}
     for pos_name in valid_positions:
@@ -225,6 +230,7 @@ def main() -> None:
 
     model, processor, device, dtype = load_model_and_processor(spec)
     decoder_layers = find_decoder_layers(model, expected_blocks=n_blocks)
+    causal_diagnostic = require_causal_alignment(model, processor, spec, device, dtype, decoder_layers, meta.iloc[0], ROOT)
     digit_tokens = get_digit_token_map(processor.tokenizer)
 
     trial_records = []
@@ -241,7 +247,7 @@ def main() -> None:
         rec_indices = rng.choice(low_pool, size=n_pairs_fold, replace=False)
         don_indices = rng.choice(high_pool, size=n_pairs_fold, replace=False)
 
-        for r_idx, d_idx in zip(rec_indices, don_indices):
+        for r_idx, d_idx in list(zip(rec_indices, don_indices)) + list(zip(don_indices, rec_indices)):
             if groups.iloc[r_idx] == groups.iloc[d_idx]:
                 continue
             r_row = meta.iloc[r_idx]
@@ -251,7 +257,7 @@ def main() -> None:
             if n_don == n_rec:
                 continue
 
-            for donor_mod, rec_mod in [("audio", "video"), ("video", "audio")]:
+            for donor_mod, rec_mod in [("audio", "video"), ("video", "audio"), ("audio", "audio"), ("video", "video")]:
                 don_inp = prepare_inputs(processor, ROOT / d_row[f"{donor_mod}_path"], donor_mod, spec, device, dtype)
                 rec_inp = prepare_inputs(processor, ROOT / r_row[f"{rec_mod}_path"], rec_mod, spec, device, dtype)
 
@@ -269,8 +275,8 @@ def main() -> None:
                 base_logit = _eval_logits(base_out, digit_tokens)
 
                 for pos_name in valid_positions:
-                    d_tok = don_pos.get(f"{pos_name}_idx")
-                    r_tok = rec_pos.get(f"{pos_name}_idx")
+                    d_tok = -1 if pos_name == "last_prefill" else don_pos.get(f"{pos_name}_idx")
+                    r_tok = -1 if pos_name == "last_prefill" else rec_pos.get(f"{pos_name}_idx")
                     if d_tok is None or r_tok is None:
                         continue
 
@@ -283,6 +289,7 @@ def main() -> None:
                         ctrl_logit = run_subspace_patch(
                             model, rec_inp, decoder_layers[b_idx], int(r_tok), don_acts[b_idx], U_ctrl, digit_tokens
                         )
+                        full_logit = run_subspace_patch(model, rec_inp, decoder_layers[b_idx], int(r_tok), don_acts[b_idx], None, digit_tokens)
                         norm_shift_num = (num_logit - base_logit) / float(n_don - n_rec)
                         norm_shift_ctrl = (ctrl_logit - base_logit) / float(n_don - n_rec)
 
@@ -301,6 +308,8 @@ def main() -> None:
                             "base_expected_num": base_logit,
                             "patched_num_expected": num_logit,
                             "patched_ctrl_expected": ctrl_logit,
+                            "patched_full_expected": full_logit,
+                            "norm_recovery_full": (full_logit-base_logit)/float(n_don-n_rec),
                             "norm_recovery_num": norm_shift_num,
                             "norm_recovery_ctrl": norm_shift_ctrl,
                             "specificity_diff": norm_shift_num - norm_shift_ctrl,
@@ -313,7 +322,7 @@ def main() -> None:
     if not trials_df.empty:
         grp_level = (
             trials_df.groupby(["direction", "position", "block", "state", "recipient_group"], as_index=False)[
-                ["norm_recovery_num", "norm_recovery_ctrl", "specificity_diff"]
+                ["norm_recovery_num", "norm_recovery_ctrl", "norm_recovery_full", "specificity_diff"]
             ]
             .mean()
         )
@@ -334,7 +343,8 @@ def main() -> None:
                 "position": pos_name,
                 "block": int(block),
                 "state": int(state),
-                "n_independent_groups": int(n_g),
+                "n_recipient_groups": int(n_g),
+                "mean_recovery_full": float(sub["norm_recovery_full"].mean()),
                 "mean_recovery_num": float(np.mean(vals_num)),
                 "mean_recovery_ctrl": float(np.mean(vals_ctrl)),
                 "mean_specificity_diff": obs_mean,
@@ -345,8 +355,12 @@ def main() -> None:
 
     metrics_df = pd.DataFrame(summary_rows)
     if not metrics_df.empty:
-        metrics_df["p_fdr_bh"] = bh_fdr(metrics_df["p_raw"].to_numpy())
-        metrics_df["p_bonferroni"] = np.minimum(1.0, metrics_df["p_raw"].to_numpy() * len(metrics_df))
+        # Donor/recipient reuse induces crossed dependence; do not report unvalidated p-values.
+        metrics_df["spec_ci_low"] = np.nan
+        metrics_df["spec_ci_high"] = np.nan
+        metrics_df["p_raw"] = np.nan
+        metrics_df["p_fdr_bh"] = np.nan
+        metrics_df["p_bonferroni"] = np.nan
     metrics_df.to_csv(out_dir / "metrics.csv", index=False)
 
     if not metrics_df.empty:
@@ -366,6 +380,7 @@ def main() -> None:
             {
                 "model": spec.key,
                 "dataset": dataset_name,
+                "causal_alignment": causal_diagnostic,
                 "validated_positions": valid_positions,
                 "candidate_blocks": candidate_blocks,
                 "statistical_unit": "recipient source_group (cluster-aggregated before bootstrap & sign-flip test)",

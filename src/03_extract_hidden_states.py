@@ -96,7 +96,7 @@ def extract_prefill_positions(
         raise RuntimeError(f"Shape inattesa delle hidden states: {[tuple(h.shape) for h in states[:2]]}")
 
     last_idx = seq_len - 1
-    vectors_last = torch.stack([h[0, last_idx] for h in states]).float().cpu().numpy()
+    vectors_last = torch.stack([h[0, last_idx].detach().float().cpu() for h in states]).numpy()
     if not np.isfinite(vectors_last).all():
         raise ValueError(f"Attivazioni non finite: {path}")
 
@@ -104,13 +104,16 @@ def extract_prefill_positions(
     raw_media_end = pos_info["media_end_idx"]
     raw_post_media = pos_info["post_media_prompt_idx"]
 
+    if seq_len != prompt_len:
+        raw_media_end = raw_post_media = None
+        pos_info["media_end_idx"] = pos_info["post_media_prompt_idx"] = None
     if raw_media_end is not None and 0 <= raw_media_end <= last_idx:
-        vectors_media_end = torch.stack([h[0, int(raw_media_end)] for h in states]).float().cpu().numpy()
+        vectors_media_end = torch.stack([h[0, int(raw_media_end)].detach().float().cpu() for h in states]).numpy()
     else:
         vectors_media_end = nan_vec
 
     if raw_post_media is not None and 0 <= raw_post_media <= last_idx:
-        vectors_post_media = torch.stack([h[0, int(raw_post_media)] for h in states]).float().cpu().numpy()
+        vectors_post_media = torch.stack([h[0, int(raw_post_media)].detach().float().cpu() for h in states]).numpy()
     else:
         vectors_post_media = nan_vec
 
@@ -124,8 +127,8 @@ def extract_prefill_positions(
     return vectors_last, multi_pos, pos_info
 
 
-def _safe_cache_name(event_id: str) -> str:
-    return hashlib.sha1(event_id.encode("utf-8")).hexdigest()[:16]
+def _safe_cache_name(event_id: str, signature: str = "") -> str:
+    return hashlib.sha256((signature + ":" + event_id).encode("utf-8")).hexdigest()[:24]
 
 
 def main() -> None:
@@ -158,9 +161,10 @@ def main() -> None:
     cache_dir = save_dir / ".partial_pairs"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
+    signature = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     missing_rows = []
     for row in pairs.itertuples(index=False):
-        cfile = cache_dir / f"{_safe_cache_name(str(row.event_id))}.npz"
+        cfile = cache_dir / f"{_safe_cache_name(str(row.event_id), signature)}.npz"
         if not cfile.exists():
             missing_rows.append(row)
 
@@ -197,7 +201,7 @@ def main() -> None:
                 for k, v in pos_info.items():
                     pair_meta[f"{m}_{k}"] = int(v) if v is not None else None
 
-            cfile = cache_dir / f"{_safe_cache_name(str(row.event_id))}.npz"
+            cfile = cache_dir / f"{_safe_cache_name(str(row.event_id), signature)}.npz"
             pair_payload["meta_json"] = np.array(json.dumps(pair_meta))
             np.savez(cfile, **pair_payload)
 
@@ -207,7 +211,7 @@ def main() -> None:
     meta_records: list[dict[str, Any]] = []
 
     for row in pairs.itertuples(index=False):
-        cfile = cache_dir / f"{_safe_cache_name(str(row.event_id))}.npz"
+        cfile = cache_dir / f"{_safe_cache_name(str(row.event_id), signature)}.npz"
         with np.load(cfile) as z:
             pmeta = json.loads(str(z["meta_json"]))
             meta_records.append(pmeta)

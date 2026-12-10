@@ -2,13 +2,11 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-import av
 import numpy as np
 import soundfile as sf
 import torch
 import torch.nn as nn
-import transformers
-from transformers import AutoModelForImageTextToText, AutoProcessor
+from importlib.metadata import version
 
 from config import MAX_NEW_TOKENS, PROMPT, VIDEO_PARAMS, ModelSpec
 
@@ -47,9 +45,9 @@ def get_runtime_metadata(model: Any, spec: ModelSpec, fallback_dtype: torch.dtyp
     active_params_est = total_params
     if num_experts and experts_per_tok and num_experts > 0:
         ratio = float(experts_per_tok) / float(num_experts)
-        active_params_est = int(total_params * (0.25 + 0.75 * ratio))
-    elif spec.total_params_b and spec.active_params_b and spec.total_params_b > 0:
-        active_params_est = int(total_params * (spec.active_params_b / spec.total_params_b))
+        active_params_est = None  # non stimabile senza il conteggio effettivo dei parametri per expert
+    elif spec.is_moe:
+        active_params_est = None
 
     return {
         "model_key": spec.key,
@@ -62,7 +60,7 @@ def get_runtime_metadata(model: Any, spec: ModelSpec, fallback_dtype: torch.dtyp
         "declared_active_params_b": spec.active_params_b,
         "total_parameters": int(total_params),
         "trainable_parameters": int(trainable_params),
-        "active_parameters_est": int(active_params_est),
+        "active_parameters_est": int(active_params_est) if active_params_est is not None else None,
         "num_experts": int(num_experts) if num_experts is not None else None,
         "num_experts_per_tok": int(experts_per_tok) if experts_per_tok is not None else None,
         "num_hidden_layers": int(num_layers) if num_layers is not None else None,
@@ -71,7 +69,7 @@ def get_runtime_metadata(model: Any, spec: ModelSpec, fallback_dtype: torch.dtyp
         "cuda_available": bool(torch.cuda.is_available()),
         "device": str(model_input_device(model)),
         "torch_version": str(torch.__version__),
-        "transformers_version": str(transformers.__version__),
+        "transformers_version": version("transformers"),
     }
 
 
@@ -81,6 +79,7 @@ def decode_audio_sf(path: str | Path) -> tuple[np.ndarray, int]:
 
 
 def decode_video_pyav(path: str | Path, params: dict[str, Any]) -> tuple[np.ndarray, dict[str, Any]]:
+    import av
     with av.open(str(path)) as container:
         stream = container.streams.video[0]
         fps = float(stream.average_rate or stream.guessed_rate or 0.0)
@@ -119,6 +118,7 @@ def decode_video_pyav(path: str | Path, params: dict[str, Any]) -> tuple[np.ndar
 
 
 def _patch_wemm_decoders(processor: Any) -> None:
+    import av
     module = import_module(type(processor).__module__)
     media = import_module(f"{module.__package__}.wemm_media")
 
@@ -161,6 +161,7 @@ def _patch_wemm_decoders(processor: Any) -> None:
 
 
 def load_model_and_processor(spec: ModelSpec) -> tuple[Any, Any, torch.device, torch.dtype]:
+    from transformers import AutoModelForImageTextToText, AutoProcessor
     if not spec.path.exists():
         raise FileNotFoundError(f"Cartella modello non trovata: {spec.path}")
 
@@ -286,7 +287,7 @@ def find_decoder_layers(model: nn.Module, expected_blocks: int) -> nn.ModuleList
     if len(candidates) == 1:
         return candidates[0][1]
     for name, mod in candidates:
-        if "language" in name or "model.layers" in name or name.endswith("layers"):
+        if "language" in name or "model.layers" in name:
             return mod
     raise RuntimeError(
         f"Impossibile identificare univocamente i {expected_blocks} blocchi decoder; "
@@ -416,3 +417,15 @@ def generate_response(
     output = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
     gen_ids = output[0, inputs.input_ids.shape[1]:]
     return processor.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+
+
+def require_causal_alignment(model, processor, spec, device, dtype, layers, row, root):
+    """Fail closed: test both modalities in actual model before using intermediate-state directions."""
+    diagnostics = {}
+    for m in ("audio", "video"):
+        inputs = prepare_inputs(processor, root / row[f"{m}_path"], m, spec, device, dtype)
+        d = verify_hook_hidden_state_alignment(model, inputs, layers)
+        if not d["intermediate_aligned"]:
+            raise RuntimeError(f"Hook non allineati per {m}: {d}")
+        diagnostics[m] = d
+    return diagnostics

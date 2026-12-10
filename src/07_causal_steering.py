@@ -23,11 +23,13 @@ from config import (
     ROOT,
     SEED,
     extract_source_groups,
+    get_prefill_length_col,
+    orthonormal_span,
     parse_args,
     require_files,
     set_global_seed,
 )
-from modeling import find_decoder_layers, load_model_and_processor, prepare_inputs
+from modeling import require_causal_alignment, find_decoder_layers, load_model_and_processor, prepare_inputs
 
 _probe_mod = importlib.import_module("04_linear_probe")
 select_alpha_nested_cv = _probe_mod.select_alpha_nested_cv
@@ -52,6 +54,7 @@ def select_discovery_layer(
     y_train: np.ndarray,
     groups_train: pd.Series,
     alpha_grid: np.ndarray,
+    tok_train: dict[str, np.ndarray] | None = None,
 ) -> tuple[int, float]:
     """Seleziona lo stato con massimo allineamento coseno esclusivamente sul discovery set."""
     n_states = states["audio"].shape[1]
@@ -62,13 +65,18 @@ def select_discovery_layer(
     best_cos = -np.inf
     best_alpha = float(alpha_grid[len(alpha_grid) // 2])
 
-    for l in range(1, n_states):
+    for l in range(1, n_states - 1):
         a_aud = select_alpha_nested_cv(states["audio"][:, l, :], y_train, g_arr, alpha_grid)
         a_vid = select_alpha_nested_cv(states["video"][:, l, :], y_train, g_arr, alpha_grid)
         cos_vals = []
         for in_tr, _ in inner_splits:
             wa = fit_ridge_direction(states["audio"][in_tr, l, :], y_train[in_tr], a_aud)
             wv = fit_ridge_direction(states["video"][in_tr, l, :], y_train[in_tr], a_vid)
+            if tok_train is not None:
+                for m, w, a in [("audio", wa, a_aud), ("video", wv, a_vid)]:
+                    t = fit_ridge_direction(states[m][in_tr,l,:], tok_train[m][in_tr], a)
+                    if np.isfinite(t).all():
+                        w[:] = unit_vec(w - (w @ t)*t)
             if np.isfinite(wa).all() and np.isfinite(wv).all():
                 cos_vals.append(float(np.dot(wa, wv)))
         if cos_vals:
@@ -83,7 +91,7 @@ def select_discovery_layer(
 def exact_qr_orthogonal_control(u_audio: np.ndarray, u_video: np.ndarray, seed: int) -> np.ndarray:
     """Restituisce un versore casuale rigorosamente ortogonale sia a u_audio sia a u_video."""
     rng = np.random.default_rng(seed)
-    Q, _ = np.linalg.qr(np.column_stack([u_audio, u_video]), mode="reduced")
+    Q = orthonormal_span(np.column_stack([u_audio, u_video]))
     v = rng.standard_normal(u_audio.shape[0])
     v = v - Q @ (Q.T @ v)
     u_ctrl = unit_vec(v)
@@ -143,6 +151,7 @@ def run_steered_sample(
     keys = sorted(digit_tokens.keys())
     selected_logits = torch.tensor([first_logits[digit_tokens[k]] for k in keys], dtype=torch.float64)
     probs = torch.softmax(selected_logits, dim=0).numpy()
+    prob_valid_digit = float(torch.softmax(first_logits.double(), dim=0)[[digit_tokens[k] for k in keys]].sum())
     expected_num = float(np.sum(np.array(keys, dtype=np.float64) * probs))
     top_logit_num = int(keys[int(np.argmax(probs))])
 
@@ -155,6 +164,8 @@ def run_steered_sample(
         "prediction": pred,
         "top_logit_num": top_logit_num,
         "expected_num": expected_num,
+        "prob_valid_digit": prob_valid_digit,
+        "valid_response": int(pred is not None),
     }
 
 
@@ -199,6 +210,7 @@ def main() -> None:
     alpha_grid = np.unique(np.append(RIDGE_ALPHA_GRID, float(hidden_dim)))
 
     y = meta["numerosity"].to_numpy(dtype=np.float64)
+    tok = {m: np.log1p(meta[get_prefill_length_col(meta, m)].to_numpy(float)) for m in MODALITIES}
     groups = extract_source_groups(meta)
     g_arr = groups.to_numpy()
     splits = list(GroupKFold(n_splits=N_SPLITS).split(meta, y, groups))
@@ -206,7 +218,7 @@ def main() -> None:
     fold_models: list[dict[str, Any]] = []
     for fold_idx, (train_idx, test_idx) in enumerate(splits):
         train_states = {m: states[m][train_idx] for m in MODALITIES}
-        l_star, alpha_star = select_discovery_layer(train_states, y[train_idx], groups.iloc[train_idx], alpha_grid)
+        l_star, alpha_star = select_discovery_layer(train_states, y[train_idx], groups.iloc[train_idx], alpha_grid, {m:tok[m][train_idx] for m in MODALITIES})
         a_aud = select_alpha_nested_cv(states["audio"][train_idx, l_star, :], y[train_idx], g_arr[train_idx], alpha_grid)
         a_vid = select_alpha_nested_cv(states["video"][train_idx, l_star, :], y[train_idx], g_arr[train_idx], alpha_grid)
 
@@ -217,30 +229,35 @@ def main() -> None:
 
         u_shared = unit_vec(u_audio + u_video)
         if not np.isfinite(u_shared).all():
-            u_shared = u_audio.copy()
-        u_ctrl = exact_qr_orthogonal_control(u_audio, u_video, SEED + fold_idx)
+            raise RuntimeError("Direzione condivisa degenere: non sostituibile con una unimodale.")
 
-        step_scale = {
-            m: max(float(np.std(states[m][train_idx, l_star, :] @ u_shared)), 1e-6)
-            for m in MODALITIES
-        }
+        ua_tok = fit_ridge_direction(states["audio"][train_idx, l_star, :], tok["audio"][train_idx], a_aud)
+        uv_tok = fit_ridge_direction(states["video"][train_idx, l_star, :], tok["video"][train_idx], a_vid)
+        u_tok = unit_vec(ua_tok + uv_tok)
+        basis = [u_audio, u_video] + [v for v in (ua_tok, uv_tok) if np.isfinite(v).all()]
+        Q = orthonormal_span(np.column_stack(basis))
+        rv = np.random.default_rng(SEED + fold_idx).normal(size=hidden_dim)
+        u_ctrl = unit_vec(rv - Q @ (Q.T @ rv))
+        if not np.isfinite(u_ctrl).all():
+            raise RuntimeError("Controllo ortogonale degenere")
+        random = unit_vec(np.random.default_rng(SEED + 100 + fold_idx).normal(size=hidden_dim))
+        directions = {"shared": u_shared, "audio": u_audio, "video": u_video, "orthogonal_ctrl": u_ctrl, "random_ctrl": random}
+        if np.isfinite(u_tok).all():
+            directions["token_count"] = u_tok
+        step_scale = {m: {k: max(float(np.std(states[m][train_idx, l_star, :] @ u)), 1e-6) for k,u in directions.items()} for m in MODALITIES}
         fold_models.append({
             "fold": fold_idx,
             "train_idx": train_idx,
             "test_idx": test_idx,
             "target_state": l_star,
             "alpha_selected": alpha_star,
-            "directions": {
-                "shared": u_shared,
-                "audio": u_audio,
-                "video": u_video,
-                "orthogonal_ctrl": u_ctrl,
-            },
+            "directions": directions,
             "step_scale": step_scale,
         })
 
     model, processor, device, dtype = load_model_and_processor(spec)
     decoder_layers = find_decoder_layers(model, expected_blocks=n_states - 1)
+    causal_diagnostic = require_causal_alignment(model, processor, spec, device, dtype, decoder_layers, meta.iloc[0], ROOT)
     digit_tokens = get_digit_token_map(processor.tokenizer)
     alphas = [-2.0, -1.0, 0.0, 1.0, 2.0]
 
@@ -277,7 +294,7 @@ def main() -> None:
                     for alpha in alphas:
                         if alpha == 0.0:
                             continue
-                        delta = torch.from_numpy(alpha * step_scale[modality] * u_vec)
+                        delta = torch.from_numpy(alpha * step_scale[modality][dir_name] * u_vec)
                         res = run_steered_sample(model, processor, inputs, target_block, delta, digit_tokens)
                         records.append({
                             "fold": fm["fold"],
@@ -311,6 +328,9 @@ def main() -> None:
             N_BOOT,
             SEED,
         )
+        base_err = base_aligned - grp_sorted["numerosity"].to_numpy()
+        patched_err = grp_sorted["expected_num"].to_numpy() - grp_sorted["numerosity"].to_numpy()
+        under, over = base_err < -.5, base_err > .5
         valid_pred = grp["prediction"].dropna()
         rho_logit = float(spearmanr(grp["numerosity"], grp["expected_num"]).statistic)
         rho_gen = (
@@ -322,6 +342,8 @@ def main() -> None:
             "modality": mod,
             "direction": d_name,
             "alpha": alpha,
+            "mean_prob_valid_digit": float(grp["prob_valid_digit"].mean()),
+            "invalid_response_rate": float(1-grp["valid_response"].mean()),
             "mean_expected_logit": float(grp["expected_num"].mean()),
             "logit_shift_vs_base": shift,
             "shift_ci_low": ci_lo,
@@ -331,11 +353,16 @@ def main() -> None:
             "accuracy": float((grp["prediction"] == grp["numerosity"]).mean()),
             "mae_generated": float((grp["prediction"] - grp["numerosity"]).abs().mean()),
             "mae_logit": float((grp["expected_num"] - grp["numerosity"]).abs().mean()),
+            "delta_mae_underestimated": float(np.mean(np.abs(patched_err[under])-np.abs(base_err[under]))) if under.any() else np.nan,
+            "delta_mae_overestimated": float(np.mean(np.abs(patched_err[over])-np.abs(base_err[over]))) if over.any() else np.nan,
             "spearman_logit": rho_logit,
             "spearman_generated": rho_gen,
         })
 
     summary = pd.DataFrame(summary_rows)
+    for ctrl in ("orthogonal_ctrl", "random_ctrl"):
+        lookup = summary[summary.direction == ctrl].set_index(["modality", "alpha"])["logit_shift_vs_base"]
+        summary["specificity_vs_" + ctrl] = [r.logit_shift_vs_base - lookup.get((r.modality, r.alpha), np.nan) for r in summary.itertuples()]
     summary.to_csv(out_dir / "summary.csv", index=False)
 
     fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.3), dpi=200)
@@ -344,6 +371,8 @@ def main() -> None:
         ("audio", "--s"),
         ("video", "-.d"),
         ("orthogonal_ctrl", ":^"),
+        ("random_ctrl", ":v"),
+        ("token_count", ":P"),
     ]
     for ax, mod in zip(axes, MODALITIES):
         sub = summary[summary["modality"] == mod]
@@ -363,6 +392,7 @@ def main() -> None:
             {
                 "model": spec.key,
                 "dataset": dataset_name,
+                "causal_alignment": causal_diagnostic,
                 "validation": "5-fold GroupKFold out-of-sample discovery/test (Nested CV Ridge)",
                 "fold_target_states": [fm["target_state"] for fm in fold_models],
                 "fold_step_scales": [fm["step_scale"] for fm in fold_models],

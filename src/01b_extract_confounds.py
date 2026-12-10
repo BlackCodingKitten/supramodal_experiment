@@ -3,6 +3,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
+from scipy.signal import find_peaks
+from scipy.stats import spearmanr
 
 from config import (
     CONFOUNDS_DIAG_PATH,
@@ -32,7 +34,11 @@ def compute_audio_confounds(audio_path: Path) -> dict[str, float]:
     else:
         env_std = float(np.std(np.abs(wav))) if len(wav) > 0 else np.nan
 
+    env = framed if len(wav) >= win else np.abs(wav)
+    norm = (env - env.min()) / (np.ptp(env) + 1e-12) if len(env) else env
+    peaks, _ = find_peaks(norm, prominence=.15, distance=3)
     return {
+        "audio_onset_rate": float(len(peaks)/max(duration_s,1e-6)),
         "audio_duration_s": duration_s,
         "audio_log_rms": log_rms,
         "audio_env_std": env_std,
@@ -50,8 +56,12 @@ def compute_video_confounds(video_path: Path) -> dict[str, float]:
     else:
         motion_mean = 0.0
         motion_std = 0.0
+        diffs = np.zeros(1)
 
+    norm = (diffs - diffs.min()) / (np.ptp(diffs) + 1e-12)
+    peaks, _ = find_peaks(norm, prominence=.15)
     return {
+        "video_motion_peak_rate": float(len(peaks)/max(duration_s,1e-6)),
         "video_duration_s": duration_s,
         "video_motion_mean": motion_mean,
         "video_motion_std": motion_std,
@@ -97,7 +107,13 @@ def extract_confounds(
     out_df = pd.DataFrame(rows)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     out_df.to_csv(output_path, index=False)
-    pd.DataFrame(diag_rows).to_csv(diag_path, index=False)
+    pd.DataFrame(diag_rows, columns=["event_id","modality","error"]).to_csv(diag_path.with_name("confounds_errors.csv"), index=False)
+    diagnostics = []
+    for col in out_df.select_dtypes(include="number").columns.drop("numerosity"):
+        z = out_df[[col,"numerosity"]].dropna()
+        rho = spearmanr(z[col],z.numerosity).statistic if len(z)>2 and z[col].nunique()>1 else np.nan
+        diagnostics.append(dict(feature=col,n_valid=len(z),spearman_with_numerosity=rho))
+    pd.DataFrame(diagnostics).to_csv(diag_path,index=False)
     print(f"Confondenti salvati in {output_path} ({len(out_df)} righe, {len(diag_rows)} anomalie).")
     return out_df
 
