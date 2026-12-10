@@ -1,0 +1,9 @@
+feature,role,n_valid,spearman_with_numerosity,p_value
+audio_duration_s,extrinsic_audio,143,0.3905014490634206,1.424271489512818e-06
+audio_log_rms,extrinsic_audio,143,0.0025698809121395523,0.9756988875865424
+audio_env_std,extrinsic_audio,143,-0.013095831497478266,0.876635605195363
+audio_onset_rate,kinematic_rate_audio,143,0.08231902177225743,0.3283648507326953
+video_duration_s,extrinsic_video,139,0.3829764645238512,3.2695959927807525e-06
+video_motion_mean,extrinsic_video,139,0.09667392915613839,0.25757960591714096
+video_motion_std,extrinsic_video,139,0.07353821089848818,0.38960212364323815
+video_motion_peak_rate,kinematic_rate_video,139,-0.028743762244665422,0.7369514213145674

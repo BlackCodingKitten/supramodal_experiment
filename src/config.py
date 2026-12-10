@@ -12,6 +12,8 @@ DATASET_DIR = ROOT / "data" / "dataset"
 DATASET_PATH = DATASET_DIR / "count_pairs.csv"
 MODELS_DIR = ROOT / "models"
 OUT_BASE = ROOT / "output"
+CONFOUNDS_PATH = DATASET_DIR / "stimulus_confounds.csv"
+CONFOUNDS_DIAG_PATH = DATASET_DIR / "confounds_diagnostics.csv"
 
 # Parametri sperimentali condivisi
 MODALITIES = ("audio", "video")
@@ -21,6 +23,7 @@ MAX_NEW_TOKENS = 16
 
 N_SPLITS = 5
 N_PERM = 2000
+N_BOOT = 2000
 SEED = 42
 
 
