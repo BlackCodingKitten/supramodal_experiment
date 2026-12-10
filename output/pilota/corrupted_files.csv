@@ -1,0 +1,5 @@
+event_id,modality,path,numerosity,error
+Data/ExtremCountAV/a7cRojOdljw,video,data/raw/media/ExtremCountAV/a7cRojOdljw.mp4,6,InvalidDataError: [Errno 1094995529] Invalid data found when processing input: '/home/deodati/Desktop/supramodal_research/data/raw/media/ExtremCountAV/a7cRojOdljw.mp4'
+Data/ExtremCountAV/hPuylJBmk_8,video,data/raw/media/ExtremCountAV/hPuylJBmk_8.mp4,6,InvalidDataError: [Errno 1094995529] Invalid data found when processing input: '/home/deodati/Desktop/supramodal_research/data/raw/media/ExtremCountAV/hPuylJBmk_8.mp4'
+Data/ExtremCountAV/sFnX5gB99r8,video,data/raw/media/ExtremCountAV/sFnX5gB99r8.mp4,6,InvalidDataError: [Errno 1094995529] Invalid data found when processing input: '/home/deodati/Desktop/supramodal_research/data/raw/media/ExtremCountAV/sFnX5gB99r8.mp4'
+Data/ExtremCountAV/uby2dcP6cmw,video,data/raw/media/ExtremCountAV/uby2dcP6cmw.mp4,5,InvalidDataError: [Errno 1094995529] Invalid data found when processing input: '/home/deodati/Desktop/supramodal_research/data/raw/media/ExtremCountAV/uby2dcP6cmw.mp4'

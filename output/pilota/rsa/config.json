@@ -1,0 +1,25 @@
+{
+  "model": "wemm-2b",
+  "dataset": "extremcount",
+  "shape": [
+    139,
+    25,
+    2048
+  ],
+  "n_source_groups": 134,
+  "confound_columns": [
+    "audio_prefill_tokens",
+    "video_prefill_tokens",
+    "audio_duration_s",
+    "audio_log_rms",
+    "audio_env_std",
+    "audio_onset_rate",
+    "video_duration_s",
+    "video_motion_mean",
+    "video_motion_std",
+    "video_motion_peak_rate"
+  ],
+  "permutation_method": "Raw group-subset label/index shuffle; partial RSA descriptive only",
+  "p_values_apply_to": "rho_subset, not full-sample rho",
+  "n_permutations": 2000
+}

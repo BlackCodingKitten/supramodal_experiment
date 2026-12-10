@@ -1,0 +1,23 @@
+{
+  "model": "wemm-2b",
+  "dataset": "extremcount",
+  "shape": [
+    139,
+    25,
+    2048
+  ],
+  "alpha_selection": "Fixed hidden_dim (label-independent permutation)",
+  "confound_columns": [
+    "log1p_prefill_tokens",
+    "audio_duration_s",
+    "audio_log_rms",
+    "audio_env_std",
+    "audio_onset_rate",
+    "video_duration_s",
+    "video_motion_mean",
+    "video_motion_std",
+    "video_motion_peak_rate"
+  ],
+  "permutation_scheme": "Exact source-group stratified permutation without replacement",
+  "n_permutations": 2000
+}

@@ -1,0 +1,17 @@
+{
+  "dry_run_metadata": false,
+  "n_pairs": 89,
+  "n_source_groups": 84,
+  "families": [
+    "harmonic_circle",
+    "percussive_square",
+    "fm_triangle",
+    "filtered_diamond"
+  ],
+  "target_video_fps": 8.0,
+  "design": "compact",
+  "n_per_cell": 4,
+  "seed": 42,
+  "all_sampling_preserves_count": true,
+  "dataset_sha256": "bba6d528126f322908cf09ead38d1eb079076965e837cbf34a6672c12fec9852"
+}
