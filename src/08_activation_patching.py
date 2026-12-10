@@ -1,5 +1,5 @@
+import importlib
 import json
-import re
 from typing import Any
 
 import matplotlib.pyplot as plt
@@ -18,57 +18,58 @@ from config import (
     N_BOOT,
     N_PERM,
     N_SPLITS,
+    PROMPT,
+    RIDGE_ALPHA_GRID,
     ROOT,
     SEED,
-    exact_group_permutations,
     extract_source_groups,
     parse_args,
     require_files,
     set_global_seed,
 )
-from modeling import inspect_sequence_positions, load_model_and_processor, prepare_inputs
+from modeling import find_decoder_layers, inspect_sequence_positions, load_model_and_processor, prepare_inputs
+
+_probe_mod = importlib.import_module("04_linear_probe")
+select_alpha_nested_cv = _probe_mod.select_alpha_nested_cv
 
 
 def unit_vec(v: np.ndarray) -> np.ndarray:
-    n = np.linalg.norm(v)
-    return v / n if n > 1e-12 else np.full_like(v, np.nan, dtype=np.float64)
+    norm = np.linalg.norm(v)
+    return v / norm if norm > 1e-12 else np.full_like(v, np.nan, dtype=np.float64)
 
 
-def fit_ridge_direction(X: np.ndarray, y: np.ndarray, alpha: float) -> np.ndarray:
-    reg = make_pipeline(StandardScaler(), Ridge(alpha=alpha)).fit(X, y)
-    sc: StandardScaler = reg.named_steps["standardscaler"]
-    rd: Ridge = reg.named_steps["ridge"]
-    return unit_vec(rd.coef_ / sc.scale_)
+def fit_position_subspace_basis(
+    X_aud_tr: np.ndarray,
+    X_vid_tr: np.ndarray,
+    y_tr: np.ndarray,
+    groups_tr: np.ndarray,
+    alpha_grid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stima la base ortonormale U_num del sottospazio numerico AV e un sottospazio ortogonale U_ctrl di pari rango."""
+    a_aud = select_alpha_nested_cv(X_aud_tr, y_tr, groups_tr, alpha_grid)
+    a_vid = select_alpha_nested_cv(X_vid_tr, y_tr, groups_tr, alpha_grid)
 
+    reg_a = make_pipeline(StandardScaler(), Ridge(alpha=a_aud)).fit(X_aud_tr, y_tr)
+    wa = unit_vec(
+        reg_a.named_steps["ridge"].coef_
+        / np.where(reg_a.named_steps["standardscaler"].scale_ > 1e-12, reg_a.named_steps["standardscaler"].scale_, 1.0)
+    )
 
-def orthonormal_basis(vecs: list[np.ndarray]) -> np.ndarray:
-    Q, _ = np.linalg.qr(np.column_stack(vecs), mode="reduced")
-    return Q
+    reg_v = make_pipeline(StandardScaler(), Ridge(alpha=a_vid)).fit(X_vid_tr, y_tr)
+    wv = unit_vec(
+        reg_v.named_steps["ridge"].coef_
+        / np.where(reg_v.named_steps["standardscaler"].scale_ > 1e-12, reg_v.named_steps["standardscaler"].scale_, 1.0)
+    )
 
+    U_num, R = np.linalg.qr(np.column_stack([wa, wv]), mode="reduced")
+    rank = int(np.sum(np.abs(np.diag(R)) > 1e-8))
+    U_num = U_num[:, : max(rank, 1)]
 
-def orthogonal_control_basis(Q_num: np.ndarray, seed: int) -> np.ndarray:
-    rng = np.random.default_rng(seed)
-    d, r = Q_num.shape
-    V = rng.standard_normal((d, r))
-    V = V - Q_num @ (Q_num.T @ V)
-    Q_ctrl, _ = np.linalg.qr(V, mode="reduced")
-    if np.max(np.abs(Q_num.T @ Q_ctrl)) > 1e-10:
-        raise RuntimeError("Sottospazio di controllo non ortogonale al sottospazio numerico.")
-    return Q_ctrl
-
-
-def find_decoder_layers(model: nn.Module, expected_blocks: int) -> nn.ModuleList:
-    candidates = [
-        (name, mod)
-        for name, mod in model.named_modules()
-        if isinstance(mod, nn.ModuleList) and len(mod) == expected_blocks
-    ]
-    if len(candidates) == 1:
-        return candidates[0][1]
-    for name, mod in candidates:
-        if "language" in name or "model.layers" in name or name.endswith("layers"):
-            return mod
-    raise RuntimeError(f"Impossibile identificare i {expected_blocks} blocchi decoder.")
+    rng = np.random.default_rng(SEED + U_num.shape[1])
+    rand_mat = rng.standard_normal((X_aud_tr.shape[1], U_num.shape[1]))
+    rand_mat = rand_mat - U_num @ (U_num.T @ rand_mat)
+    U_ctrl, _ = np.linalg.qr(rand_mat, mode="reduced")
+    return U_num, U_ctrl
 
 
 def get_digit_token_map(tokenizer: Any) -> dict[int, int]:
@@ -77,356 +78,304 @@ def get_digit_token_map(tokenizer: Any) -> dict[int, int]:
         ids = tokenizer.encode(str(k), add_special_tokens=False)
         if len(ids) == 1:
             mapping[k] = int(ids[0])
+    if len(mapping) < 9:
+        raise RuntimeError(f"Token numerici singoli insufficienti: {mapping}")
     return mapping
 
 
-def select_probe_layers(n_states: int) -> list[int]:
-    """Seleziona 5 profondità relative rappresentative (escludendo embedding layer 0)."""
-    n_blocks = n_states - 1
-    fracs = [0.25, 0.50, 0.67, 0.83, 1.0]
-    layers = sorted({max(1, min(n_blocks, int(round(f * n_blocks)))) for f in fracs})
-    return layers
-
-
-def build_test_patching_pairs(
-    meta: pd.DataFrame,
-    test_idx: np.ndarray,
-    groups: pd.Series,
-    max_pairs_per_fold: int = 24,
-    seed: int = SEED,
-) -> list[tuple[int, int, int]]:
-    """Costruisce triple (src_idx, tgt_idx, matched_donor_idx) esclusivamente nel test fold tra gruppi distinti."""
-    rng = np.random.default_rng(seed)
-    sub = meta.iloc[test_idx]
-    y_sub = sub["numerosity"].to_numpy(dtype=int)
-    g_sub = groups.iloc[test_idx].to_numpy()
-
-    triples: list[tuple[int, int, int]] = []
-    order = rng.permutation(len(test_idx))
-    for i_local in order:
-        y_t = y_sub[i_local]
-        g_t = g_sub[i_local]
-        # Sorgente con numerosità diversa (|y_s - y_t| >= 2) e gruppo distinto
-        src_cands = np.where((g_sub != g_t) & (np.abs(y_sub - y_t) >= 2))[0]
-        # Donor di controllo con stessa numerosità del target (y_d == y_t) ma gruppo distinto
-        donor_cands = np.where((g_sub != g_t) & (y_sub == y_t))[0]
-        if len(src_cands) == 0 or len(donor_cands) == 0:
-            continue
-        s_local = int(rng.choice(src_cands))
-        d_local = int(rng.choice(donor_cands))
-        triples.append((int(test_idx[s_local]), int(test_idx[i_local]), int(test_idx[d_local])))
-        if len(triples) >= max_pairs_per_fold:
-            break
-    return triples
+def _eval_logits(out: Any, digit_tokens: dict[int, int]) -> float:
+    first_logits = out.scores[0][0].float().cpu()
+    keys = sorted(digit_tokens.keys())
+    selected_logits = torch.tensor([first_logits[digit_tokens[k]] for k in keys], dtype=torch.float64)
+    probs = torch.softmax(selected_logits, dim=0).numpy()
+    return float(np.sum(np.array(keys, dtype=np.float64) * probs))
 
 
 @torch.inference_mode()
-def capture_prefill_activation(
+def capture_donor_activations(
+    model: Any,
+    inputs: Any,
+    decoder_layers: nn.ModuleList,
+    target_blocks: list[int],
+    token_idx: int,
+) -> dict[int, torch.Tensor]:
+    captured: dict[int, torch.Tensor] = {}
+    handles = []
+
+    for b_idx in target_blocks:
+        def make_hook(block_i: int):
+            def hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
+                h = out[0] if isinstance(out, tuple) else out
+                if isinstance(h, torch.Tensor) and h.ndim == 3 and h.shape[1] > 1:
+                    pos = min(token_idx, h.shape[1] - 1)
+                    captured[block_i] = h[0, pos].detach().clone().cpu()
+            return hook
+        handles.append(decoder_layers[b_idx].register_forward_hook(make_hook(b_idx)))
+
+    try:
+        model(**inputs, use_cache=False)
+    finally:
+        for h in handles:
+            h.remove()
+
+    return captured
+
+
+@torch.inference_mode()
+def run_subspace_patch(
     model: Any,
     inputs: Any,
     decoder_block: nn.Module,
-    token_pos: int,
-) -> torch.Tensor:
-    captured: list[torch.Tensor] = []
+    token_idx: int,
+    donor_vec_cpu: torch.Tensor,
+    U_basis_np: np.ndarray,
+    digit_tokens: dict[int, int],
+) -> float:
+    U_cpu = torch.from_numpy(U_basis_np).float()
 
     def hook_fn(_mod: nn.Module, _inp: Any, out: Any) -> Any:
         h = out[0] if isinstance(out, tuple) else out
-        if h.ndim == 3 and h.shape[1] > 1:
-            pos = min(token_pos, h.shape[1] - 1)
-            captured.append(h[0, pos, :].detach().clone())
+        if isinstance(h, torch.Tensor) and h.ndim == 3 and h.shape[1] > 1:
+            pos = min(token_idx, h.shape[1] - 1)
+            patched = h.clone()
+            rec_vec = patched[0, pos].float().cpu()
+            don_vec = donor_vec_cpu.float()
+            delta_sub = U_cpu @ (U_cpu.T @ (don_vec - rec_vec))
+            patched[0, pos] = patched[0, pos] + delta_sub.to(device=patched.device, dtype=patched.dtype)
+            return (patched, *out[1:]) if isinstance(out, tuple) else patched
         return out
 
     handle = decoder_block.register_forward_hook(hook_fn)
     try:
-        model(**inputs, use_cache=False)
-    finally:
-        handle.remove()
-
-    if not captured:
-        raise RuntimeError("Cattura attivazione sorgente fallita.")
-    return captured[0]
-
-
-@torch.inference_mode()
-def run_patched_generation(
-    model: Any,
-    processor: Any,
-    inputs: Any,
-    decoder_block: nn.Module | None,
-    token_pos: int,
-    patched_vec: torch.Tensor | None,
-    digit_tokens: dict[int, int],
-    max_new_tokens: int = 8,
-) -> dict[str, Any]:
-    handle = None
-    if decoder_block is not None and patched_vec is not None:
-        def hook_fn(_mod: nn.Module, _inp: Any, out: Any) -> Any:
-            h = out[0] if isinstance(out, tuple) else out
-            if h.ndim == 3 and h.shape[1] > 1:
-                pos = min(token_pos, h.shape[1] - 1)
-                h_mod = h.clone()
-                h_mod[0, pos, :] = patched_vec.to(device=h.device, dtype=h.dtype)
-                return (h_mod, *out[1:]) if isinstance(out, tuple) else h_mod
-            return out
-
-        handle = decoder_block.register_forward_hook(hook_fn)
-
-    try:
         out = model.generate(
             **inputs,
-            max_new_tokens=max_new_tokens,
+            max_new_tokens=1,
             do_sample=False,
             return_dict_in_generate=True,
             output_scores=True,
         )
     finally:
-        if handle is not None:
-            handle.remove()
+        handle.remove()
 
-    first_logits = out.scores[0][0].float().cpu()
-    full_probs = torch.softmax(first_logits.to(torch.float64), dim=0)
-    keys = sorted(digit_tokens.keys())
-    digit_probs = np.array([float(full_probs[digit_tokens[k]].item()) for k in keys], dtype=np.float64)
-    p_valid = float(np.sum(digit_probs))
-    cond_probs = digit_probs / p_valid if p_valid > 1e-12 else np.ones(len(keys)) / len(keys)
-    expected_num = float(np.sum(np.array(keys, dtype=np.float64) * cond_probs))
-
-    gen_ids = out.sequences[0, inputs.input_ids.shape[1]:]
-    answer = processor.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
-    pred = int(answer) if re.fullmatch(r"[0-9]+", answer) else None
-
-    return {
-        "answer": answer,
-        "prediction": pred,
-        "valid_response": int(pred is not None),
-        "prob_valid_digit": p_valid,
-        "expected_num": expected_num,
-    }
+    return _eval_logits(out, digit_tokens)
 
 
-def compute_patched_vector(
-    h_src: torch.Tensor,
-    h_tgt: torch.Tensor,
-    h_donor: torch.Tensor,
-    condition: str,
-    Q_num: torch.Tensor,
-    Q_ctrl: torch.Tensor,
-) -> torch.Tensor | None:
-    if condition == "baseline":
-        return None
-    if condition == "full_activation":
-        return h_src
-    if condition == "numerical_subspace":
-        diff = h_src - h_tgt
-        return h_tgt + Q_num @ (Q_num.T @ diff)
-    if condition == "orthogonal_control_subspace":
-        diff = h_src - h_tgt
-        return h_tgt + Q_ctrl @ (Q_ctrl.T @ diff)
-    if condition == "shuffled_source_control":
-        diff = h_donor - h_tgt
-        return h_tgt + Q_num @ (Q_num.T @ diff)
-    raise ValueError(f"Condizione patching non riconosciuta: {condition}")
+def bh_fdr(p_vals: np.ndarray) -> np.ndarray:
+    n = len(p_vals)
+    order = np.argsort(p_vals)
+    ranked = p_vals[order] * n / np.arange(1, n + 1)
+    q = np.minimum.accumulate(ranked[::-1])[::-1]
+    out = np.empty_like(p_vals)
+    out[order] = np.clip(q, 0.0, 1.0)
+    return out
 
 
 def main() -> None:
     set_global_seed(SEED)
-    spec, dirs = parse_args("Cross-Modal Activation Patching multi-posizione e multi-layer")
+    spec, dirs = parse_args("Causal Subspace Activation Patching cross-modale multi-posizione")
     hidden_dir = dirs["hidden"]
     out_dir = dirs["patching"]
-    require_files([hidden_dir / "metadata.csv", hidden_dir / "audio.npy", hidden_dir / "video.npy"], "03_extract_hidden_states.py")
+    dataset_name = str(dirs["dataset_name"])
+
+    require_files(
+        [hidden_dir / "metadata.csv", hidden_dir / "audio.npy", hidden_dir / "video.npy", hidden_dir / "config.json"],
+        "03_extract_hidden_states.py",
+        check_synthetic_media=(dataset_name == "synthetic"),
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     meta = pd.read_csv(hidden_dir / "metadata.csv")
-    states = {m: np.asarray(np.load(hidden_dir / f"{m}.npy"), dtype=np.float64) for m in MODALITIES}
-    _, n_states, hidden_dim = states["audio"].shape
-    alpha_ridge = float(hidden_dim)
+    h_cfg = json.loads((hidden_dir / "config.json").read_text(encoding="utf-8"))
+    states_last = {m: np.asarray(np.load(hidden_dir / f"{m}.npy"), dtype=np.float64) for m in MODALITIES}
+    _, n_states, hidden_dim = states_last["audio"].shape
 
+    pos_states: dict[str, dict[str, np.ndarray]] = {"last_prefill": states_last}
+    for m in MODALITIES:
+        pos_file = hidden_dir / f"{m}_positions.npz"
+        if pos_file.exists():
+            with np.load(pos_file) as z:
+                if h_cfg.get("has_media_end_positions") and "media_end" in z and np.isfinite(z["media_end"]).all():
+                    pos_states.setdefault("media_end", {})[m] = np.asarray(z["media_end"], dtype=np.float64)
+                if h_cfg.get("has_post_media_positions") and "post_media_prompt" in z and np.isfinite(z["post_media_prompt"]).all():
+                    pos_states.setdefault("post_media_prompt", {})[m] = np.asarray(z["post_media_prompt"], dtype=np.float64)
+
+    valid_positions = [p for p in ("media_end", "post_media_prompt", "last_prefill") if p in pos_states and len(pos_states[p]) == 2]
     y = meta["numerosity"].to_numpy(dtype=np.float64)
     groups = extract_source_groups(meta)
+    g_arr = groups.to_numpy()
     splits = list(GroupKFold(n_splits=N_SPLITS).split(meta, y, groups))
-    probe_layers = select_probe_layers(n_states)
+    alpha_grid = np.unique(np.append(RIDGE_ALPHA_GRID, float(hidden_dim)))
 
-    # Pre-calcola sottospazi numerici e ortogonali di controllo strictly out-of-fold
-    fold_subspaces: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
-    for f_idx, (train_idx, _) in enumerate(splits):
-        for l in probe_layers:
-            wa = fit_ridge_direction(states["audio"][train_idx, l, :], y[train_idx], alpha_ridge)
-            wv = fit_ridge_direction(states["video"][train_idx, l, :], y[train_idx], alpha_ridge)
-            Q_num = orthonormal_basis([wa, wv])
-            Q_ctrl = orthogonal_control_basis(Q_num, SEED + f_idx * 100 + l)
-            fold_subspaces[(f_idx, l)] = (Q_num, Q_ctrl)
+    n_blocks = n_states - 1
+    candidate_blocks = sorted(set(np.linspace(0, n_blocks - 1, min(8, n_blocks), dtype=int).tolist()))
+
+    subspaces: dict[tuple[str, int, int], tuple[np.ndarray, np.ndarray]] = {}
+    for pos_name in valid_positions:
+        for b_idx in candidate_blocks:
+            state_idx = b_idx + 1
+            for fold_idx, (tr_idx, _) in enumerate(splits):
+                U_num, U_ctrl = fit_position_subspace_basis(
+                    pos_states[pos_name]["audio"][tr_idx, state_idx, :],
+                    pos_states[pos_name]["video"][tr_idx, state_idx, :],
+                    y[tr_idx],
+                    g_arr[tr_idx],
+                    alpha_grid,
+                )
+                subspaces[(pos_name, b_idx, fold_idx)] = (U_num, U_ctrl)
 
     model, processor, device, dtype = load_model_and_processor(spec)
-    decoder_layers = find_decoder_layers(model, expected_blocks=n_states - 1)
+    decoder_layers = find_decoder_layers(model, expected_blocks=n_blocks)
     digit_tokens = get_digit_token_map(processor.tokenizer)
 
-    transfers = [
-        ("audio->video", "audio", "video"),
-        ("video->audio", "video", "audio"),
-        ("audio->audio", "audio", "audio"),
-        ("video->video", "video", "video"),
-    ]
-    positions = ["media_end", "post_media_prompt", "last_prefill"]
-    conditions = [
-        "baseline",
-        "full_activation",
-        "numerical_subspace",
-        "orthogonal_control_subspace",
-        "shuffled_source_control",
-    ]
-
-    records = []
-    for f_idx, (_, test_idx) in enumerate(tqdm(splits, desc=f"Patching ({spec.key})", unit="fold")):
-        triples = build_test_patching_pairs(meta, test_idx, groups, max_pairs_per_fold=20, seed=SEED + f_idx)
-        for src_idx, tgt_idx, donor_idx in triples:
-            row_s, row_t, row_d = meta.iloc[src_idx], meta.iloc[tgt_idx], meta.iloc[donor_idx]
-            y_src, y_tgt = int(row_s["numerosity"]), int(row_t["numerosity"])
-
-            # Prepara gli input una volta per stimolo
-            inps = {}
-            pos_maps = {}
-            for tag, r in [("src", row_s), ("tgt", row_t), ("donor", row_d)]:
-                for m in MODALITIES:
-                    inp = prepare_inputs(processor, ROOT / r[f"{m}_path"], m, spec, device, dtype)
-                    inps[(tag, m)] = inp
-                    pos_maps[(tag, m)] = inspect_sequence_positions(processor, inp)
-
-            for tr_name, m_src, m_tgt in transfers:
-                base_out = run_patched_generation(
-                    model, processor, inps[("tgt", m_tgt)], None, 0, None, digit_tokens
-                )
-                for l in probe_layers:
-                    block = decoder_layers[l - 1]
-                    Q_num_np, Q_ctrl_np = fold_subspaces[(f_idx, l)]
-                    Q_num_t = torch.from_numpy(Q_num_np).to(device=device, dtype=torch.float32)
-                    Q_ctrl_t = torch.from_numpy(Q_ctrl_np).to(device=device, dtype=torch.float32)
-
-                    for pos_name in positions:
-                        pos_s = pos_maps[("src", m_src)][f"{pos_name}_idx"]
-                        pos_t = pos_maps[("tgt", m_tgt)][f"{pos_name}_idx"]
-                        pos_d = pos_maps[("donor", m_src)][f"{pos_name}_idx"]
-
-                        h_s = capture_prefill_activation(model, inps[("src", m_src)], block, pos_s).float()
-                        h_t = capture_prefill_activation(model, inps[("tgt", m_tgt)], block, pos_t).float()
-                        h_d = capture_prefill_activation(model, inps[("donor", m_src)], block, pos_d).float()
-
-                        for cond in conditions:
-                            if cond == "baseline":
-                                res = base_out
-                            else:
-                                h_patch = compute_patched_vector(h_s, h_t, h_d, cond, Q_num_t, Q_ctrl_t)
-                                res = run_patched_generation(
-                                    model, processor, inps[("tgt", m_tgt)], block, pos_t, h_patch, digit_tokens
-                                )
-
-                            delta_target = float(y_src - y_tgt)
-                            shift = float(res["expected_num"] - base_out["expected_num"])
-                            nti = shift / delta_target if abs(delta_target) > 0 else np.nan
-                            flip_ok = int(np.sign(shift) == np.sign(delta_target)) if abs(shift) > 1e-4 else 0
-
-                            records.append({
-                                "fold": f_idx,
-                                "transfer": tr_name,
-                                "src_modality": m_src,
-                                "tgt_modality": m_tgt,
-                                "layer": l,
-                                "d_norm": float(l) / float(n_states - 1),
-                                "position": pos_name,
-                                "condition": cond,
-                                "src_event_id": row_s["event_id"],
-                                "tgt_event_id": row_t["event_id"],
-                                "y_src": y_src,
-                                "y_tgt": y_tgt,
-                                "base_expected_num": base_out["expected_num"],
-                                "patched_expected_num": res["expected_num"],
-                                "shift": shift,
-                                "normalized_transfer_index": nti,
-                                "directional_flip": flip_ok,
-                                "valid_response": res["valid_response"],
-                                "prob_valid_digit": res["prob_valid_digit"],
-                            })
-
-    df = pd.DataFrame(records)
-    df.to_csv(out_dir / "patching_trials.csv", index=False)
-
-    # Sintesi statistica con cluster bootstrap CI sul gruppo target e test di permutazione sul segno del trasferimento
-    summary_rows = []
+    trial_records = []
     rng = np.random.default_rng(SEED)
-    for (tr_name, l, d_norm, pos_name, cond), grp in df.groupby(["transfer", "layer", "d_norm", "position", "condition"]):
-        ntis = grp["normalized_transfer_index"].to_numpy(dtype=np.float64)
-        obs_nti = float(np.nanmean(ntis))
-        t_groups = grp["tgt_event_id"].astype(str).str.replace(r"\.\d+$", "", regex=True).to_numpy()
-        uniq_g, inv = np.unique(t_groups, return_inverse=True)
-        g_idx = [np.where(inv == g)[0] for g in range(len(uniq_g))]
 
-        boot_nti = np.empty(min(N_BOOT, 1000), dtype=np.float64)
-        for b in range(len(boot_nti)):
-            s = rng.integers(0, len(uniq_g), size=len(uniq_g))
-            idx = np.concatenate([g_idx[g] for g in s])
-            boot_nti[b] = np.nanmean(ntis[idx])
+    for fold_idx, (_, test_idx) in enumerate(tqdm(splits, desc=f"Patching ({spec.key})", unit="fold")):
+        test_sub = meta.iloc[test_idx]
+        low_pool = test_sub[test_sub["numerosity"] <= test_sub["numerosity"].quantile(0.35)].index.to_numpy()
+        high_pool = test_sub[test_sub["numerosity"] >= test_sub["numerosity"].quantile(0.65)].index.to_numpy()
+        if len(low_pool) == 0 or len(high_pool) == 0:
+            continue
 
-        # Permutazione di segno a livello di gruppo target sotto H0: E[NTI] = 0
-        null_nti = np.empty(min(N_PERM, 1000), dtype=np.float64)
-        for b in range(len(null_nti)):
-            signs = rng.choice([-1.0, 1.0], size=len(uniq_g))
-            null_nti[b] = np.nanmean(ntis * signs[inv])
-        p_val = float((1.0 + np.sum(np.abs(null_nti) >= abs(obs_nti))) / (len(null_nti) + 1.0))
+        n_pairs_fold = min(12, len(low_pool), len(high_pool))
+        rec_indices = rng.choice(low_pool, size=n_pairs_fold, replace=False)
+        don_indices = rng.choice(high_pool, size=n_pairs_fold, replace=False)
 
-        summary_rows.append({
-            "transfer": tr_name,
-            "layer": int(l),
-            "d_norm": float(d_norm),
-            "position": pos_name,
-            "condition": cond,
-            "n_trials": len(grp),
-            "mean_nti": obs_nti,
-            "nti_ci_low": float(np.nanpercentile(boot_nti, 2.5)),
-            "nti_ci_high": float(np.nanpercentile(boot_nti, 97.5)),
-            "directional_flip_rate": float(grp["directional_flip"].mean()),
-            "valid_response_rate": float(grp["valid_response"].mean()),
-            "mean_prob_valid_digit": float(grp["prob_valid_digit"].mean()),
-            "p_raw": p_val,
-        })
+        for r_idx, d_idx in zip(rec_indices, don_indices):
+            if groups.iloc[r_idx] == groups.iloc[d_idx]:
+                continue
+            r_row = meta.iloc[r_idx]
+            d_row = meta.iloc[d_idx]
+            n_rec = int(r_row["numerosity"])
+            n_don = int(d_row["numerosity"])
+            if n_don == n_rec:
+                continue
 
-    summary = pd.DataFrame(summary_rows)
-    ctrl = summary[summary["condition"] == "orthogonal_control_subspace"].set_index(["transfer", "layer", "position"])["mean_nti"]
-    summary["specificity_vs_orthogonal"] = [
-        r["mean_nti"] - float(ctrl.loc[(r["transfer"], r["layer"], r["position"])])
-        for _, r in summary.iterrows()
-    ]
-    summary.to_csv(out_dir / "summary.csv", index=False)
+            for donor_mod, rec_mod in [("audio", "video"), ("video", "audio")]:
+                don_inp = prepare_inputs(processor, ROOT / d_row[f"{donor_mod}_path"], donor_mod, spec, device, dtype)
+                rec_inp = prepare_inputs(processor, ROOT / r_row[f"{rec_mod}_path"], rec_mod, spec, device, dtype)
 
-    # Figura comparativa tra posizioni (media_end vs post_media_prompt vs last_prefill)
-    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.2), dpi=200, sharey=True)
-    for ax, pos_name in zip(axes, positions):
-        sub = summary[(summary["position"] == pos_name) & (summary["condition"] == "numerical_subspace")]
-        for tr_name in ["audio->video", "video->audio", "audio->audio", "video->video"]:
-            t_sub = sub[sub["transfer"] == tr_name].sort_values("d_norm")
-            ax.plot(t_sub["d_norm"], t_sub["mean_nti"], "-o", markersize=4, label=tr_name)
+                don_pos = inspect_sequence_positions(processor, don_inp, prompt=PROMPT)
+                rec_pos = inspect_sequence_positions(processor, rec_inp, prompt=PROMPT)
+
+                with torch.inference_mode():
+                    base_out = model.generate(
+                        **rec_inp,
+                        max_new_tokens=1,
+                        do_sample=False,
+                        return_dict_in_generate=True,
+                        output_scores=True,
+                    )
+                base_logit = _eval_logits(base_out, digit_tokens)
+
+                for pos_name in valid_positions:
+                    d_tok = don_pos.get(f"{pos_name}_idx")
+                    r_tok = rec_pos.get(f"{pos_name}_idx")
+                    if d_tok is None or r_tok is None:
+                        continue
+
+                    don_acts = capture_donor_activations(model, don_inp, decoder_layers, candidate_blocks, int(d_tok))
+                    for b_idx in candidate_blocks:
+                        U_num, U_ctrl = subspaces[(pos_name, b_idx, fold_idx)]
+                        num_logit = run_subspace_patch(
+                            model, rec_inp, decoder_layers[b_idx], int(r_tok), don_acts[b_idx], U_num, digit_tokens
+                        )
+                        ctrl_logit = run_subspace_patch(
+                            model, rec_inp, decoder_layers[b_idx], int(r_tok), don_acts[b_idx], U_ctrl, digit_tokens
+                        )
+                        norm_shift_num = (num_logit - base_logit) / float(n_don - n_rec)
+                        norm_shift_ctrl = (ctrl_logit - base_logit) / float(n_don - n_rec)
+
+                        trial_records.append({
+                            "fold": fold_idx,
+                            "direction": f"{donor_mod}_to_{rec_mod}",
+                            "position": pos_name,
+                            "block": b_idx,
+                            "state": b_idx + 1,
+                            "recipient_event_id": r_row["event_id"],
+                            "donor_event_id": d_row["event_id"],
+                            "recipient_group": str(groups.iloc[r_idx]),
+                            "donor_group": str(groups.iloc[d_idx]),
+                            "n_recipient": n_rec,
+                            "n_donor": n_don,
+                            "base_expected_num": base_logit,
+                            "patched_num_expected": num_logit,
+                            "patched_ctrl_expected": ctrl_logit,
+                            "norm_recovery_num": norm_shift_num,
+                            "norm_recovery_ctrl": norm_shift_ctrl,
+                            "specificity_diff": norm_shift_num - norm_shift_ctrl,
+                        })
+
+    trials_df = pd.DataFrame(trial_records)
+    trials_df.to_csv(out_dir / "patching_trials.csv", index=False)
+
+    summary_rows = []
+    if not trials_df.empty:
+        grp_level = (
+            trials_df.groupby(["direction", "position", "block", "state", "recipient_group"], as_index=False)[
+                ["norm_recovery_num", "norm_recovery_ctrl", "specificity_diff"]
+            ]
+            .mean()
+        )
+        rng_b = np.random.default_rng(SEED)
+        for (direction, pos_name, block, state), sub in grp_level.groupby(["direction", "position", "block", "state"]):
+            vals_num = sub["norm_recovery_num"].to_numpy()
+            vals_ctrl = sub["norm_recovery_ctrl"].to_numpy()
+            vals_spec = sub["specificity_diff"].to_numpy()
+            n_g = len(vals_spec)
+            boot_spec = np.array([np.mean(vals_spec[rng_b.integers(0, n_g, size=n_g)]) for _ in range(N_BOOT)])
+            signs = rng_b.choice([-1.0, 1.0], size=(N_PERM, n_g))
+            null_means = np.mean(signs * vals_spec[None, :], axis=1)
+            obs_mean = float(np.mean(vals_spec))
+            p_raw = float((1.0 + np.sum(null_means >= obs_mean)) / (N_PERM + 1.0))
+
+            summary_rows.append({
+                "direction": direction,
+                "position": pos_name,
+                "block": int(block),
+                "state": int(state),
+                "n_independent_groups": int(n_g),
+                "mean_recovery_num": float(np.mean(vals_num)),
+                "mean_recovery_ctrl": float(np.mean(vals_ctrl)),
+                "mean_specificity_diff": obs_mean,
+                "spec_ci_low": float(np.percentile(boot_spec, 2.5)),
+                "spec_ci_high": float(np.percentile(boot_spec, 97.5)),
+                "p_raw": p_raw,
+            })
+
+    metrics_df = pd.DataFrame(summary_rows)
+    if not metrics_df.empty:
+        metrics_df["p_fdr_bh"] = bh_fdr(metrics_df["p_raw"].to_numpy())
+        metrics_df["p_bonferroni"] = np.minimum(1.0, metrics_df["p_raw"].to_numpy() * len(metrics_df))
+    metrics_df.to_csv(out_dir / "metrics.csv", index=False)
+
+    if not metrics_df.empty:
+        fig, ax = plt.subplots(figsize=(9, 4), dpi=200)
+        for (direction, pos_name), sub in metrics_df.groupby(["direction", "position"]):
+            sub_s = sub.sort_values("state")
+            ax.plot(sub_s["state"], sub_s["mean_specificity_diff"], "-o", label=f"{direction} ({pos_name})")
         ax.axhline(0, color="gray", linewidth=0.8)
-        ax.set(title=f"Posizione: {pos_name}", xlabel="Profondità relativa d_norm", ylabel="Normalized Transfer Index")
-        ax.legend(fontsize=7.5)
-    plt.tight_layout()
-    plt.savefig(out_dir / "patching_positions.png", dpi=200)
-    plt.close()
+        ax.set(title=f"Subspace Activation Patching ({spec.key})", xlabel="State index", ylabel="Specificity (Num - Ctrl)")
+        ax.legend(fontsize=8)
+        plt.tight_layout()
+        plt.savefig(out_dir / "patching_effect.png", dpi=200)
+        plt.close()
 
     (out_dir / "config.json").write_text(
         json.dumps(
             {
                 "model": spec.key,
-                "dataset": str(dirs["dataset_name"]),
-                "probe_layers": probe_layers,
-                "positions_tested": positions,
-                "conditions": conditions,
-                "transfers": [t[0] for t in transfers],
-                "subspace_rank": 2,
-                "validation": "5-fold GroupKFold out-of-sample subspaces & distinct test source-groups",
+                "dataset": dataset_name,
+                "validated_positions": valid_positions,
+                "candidate_blocks": candidate_blocks,
+                "statistical_unit": "recipient source_group (cluster-aggregated before bootstrap & sign-flip test)",
+                "n_boot": N_BOOT,
+                "n_perm": N_PERM,
             },
             indent=2,
         ),
         encoding="utf-8",
     )
-    print(summary[summary["condition"] == "numerical_subspace"].head(12).to_string(index=False))
 
 
 if __name__ == "__main__":

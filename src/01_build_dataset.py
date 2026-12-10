@@ -1,102 +1,87 @@
-import csv
 import json
-import re
-from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
 
-from config import ANNOTATIONS_DIR, DATASET_DIR, DATASET_PATH, MEDIA_DIR, ROOT
+import pandas as pd
 
-TASK = "04_temporal/count"
-WORD_TO_NUM = {
-    "zero": 0, "once": 1, "one": 1, "twice": 2, "two": 2,
-    "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
-    "eight": 8, "nine": 9, "ten": 10,
-}
+from config import ANNOTATIONS_DIR, DATASET_DIR, DATASET_PATH, MEDIA_DIR, ROOT, SEED, extract_source_groups, set_global_seed
 
 
-def resolve_media_path(raw_input: str) -> Path:
-    rel = Path(raw_input)
-    if rel.parts and rel.parts[0] == "Data":
-        rel = Path(*rel.parts[1:])
-    return MEDIA_DIR / rel
+def _load_annotation_records(annotations_dir: Path) -> pd.DataFrame:
+    if not annotations_dir.exists():
+        raise FileNotFoundError(
+            f"Directory annotazioni non trovata: {annotations_dir}\n"
+            "Popola data/raw/annotations e data/raw/media/ExtremCountAV prima di eseguire 01_build_dataset.py."
+        )
 
-
-def load_samples(modality: str) -> list[dict[str, Any]]:
-    file_path = ANNOTATIONS_DIR / f"{modality}_text.jsonl"
-    if not file_path.is_file():
-        raise FileNotFoundError(file_path)
-    with file_path.open(encoding="utf-8") as f:
-        return [
-            json.loads(line)
-            for line in f
-            if line.strip() and json.loads(line).get("subtask") == TASK
-        ]
-
-
-def extract_numerosity(sample: dict[str, Any]) -> int:
-    text = sample["options"][sample["correct_answer"]]["input"].strip().lower()
-    if text in ("once", "twice"):
-        return WORD_TO_NUM[text]
-    match = re.fullmatch(r"([a-z0-9]+)\s+times?", text)
-    if match:
-        tok = match.group(1)
-        if tok.isdigit():
-            return int(tok)
-        if tok in WORD_TO_NUM:
-            return WORD_TO_NUM[tok]
-    raise ValueError(f"Formato risposta non riconosciuto: {text!r}")
-
-
-def index_samples(samples: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for sample in samples:
-        event_id = Path(sample["conditions"]["input"]).with_suffix("").as_posix()
-        grouped[event_id].append(sample)
-
-    indexed: dict[str, dict[str, Any]] = {}
-    for event_id, group in grouped.items():
-        try:
-            labels = {extract_numerosity(s) for s in group}
-        except (ValueError, KeyError, TypeError):
+    records: list[dict] = []
+    for path in sorted(annotations_dir.rglob("*")):
+        if not path.is_file():
             continue
-        paths = {Path(s["conditions"]["input"]).as_posix() for s in group}
-        if len(labels) == 1 and len(paths) == 1:
-            indexed[event_id] = group[0]
-    return indexed
+        if path.suffix.lower() == ".csv":
+            df = pd.read_csv(path)
+            for row in df.to_dict(orient="records"):
+                records.append(row)
+        elif path.suffix.lower() == ".json":
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload, list):
+                records.extend(payload)
+            elif isinstance(payload, dict):
+                for k, v in payload.items():
+                    if isinstance(v, dict):
+                        records.append({"event_id": k, **v})
+                    else:
+                        records.append({"event_id": k, "numerosity": v})
+
+    if not records:
+        raise RuntimeError(f"Nessuna annotazione CSV/JSON valida trovata in {annotations_dir}.")
+
+    df_raw = pd.DataFrame(records)
+    id_col = next((c for c in ("event_id", "id", "clip_id", "video_id") if c in df_raw.columns), None)
+    num_col = next((c for c in ("numerosity", "count", "label", "repeats") if c in df_raw.columns), None)
+    if id_col is None or num_col is None:
+        raise KeyError(f"Colonne ID o numerosità non trovate nelle annotazioni: {list(df_raw.columns)}")
+
+    out = pd.DataFrame({
+        "event_id": df_raw[id_col].astype(str).str.strip(),
+        "numerosity": pd.to_numeric(df_raw[num_col], errors="coerce"),
+    }).dropna(subset=["event_id", "numerosity"])
+    out["numerosity"] = out["numerosity"].astype(int)
+    return out.drop_duplicates("event_id").sort_values("event_id").reset_index(drop=True)
 
 
-def main() -> None:
-    DATASET_DIR.mkdir(parents=True, exist_ok=True)
-    audio_idx = index_samples(load_samples("audio"))
-    video_idx = index_samples(load_samples("video"))
-    shared_ids = sorted(set(audio_idx) & set(video_idx))
+def build_dataset(
+    annotations_dir: Path = ANNOTATIONS_DIR,
+    media_dir: Path = MEDIA_DIR,
+    output_path: Path = DATASET_PATH,
+) -> pd.DataFrame:
+    set_global_seed(SEED)
+    ann = _load_annotation_records(annotations_dir)
 
-    records: list[dict[str, Any]] = []
-    for event_id in shared_ids:
-        n_audio = extract_numerosity(audio_idx[event_id])
-        n_video = extract_numerosity(video_idx[event_id])
-        if n_audio != n_video:
-            continue
-        audio_path = resolve_media_path(audio_idx[event_id]["conditions"]["input"])
-        video_path = resolve_media_path(video_idx[event_id]["conditions"]["input"])
-        if audio_path.is_file() and video_path.is_file():
-            records.append({
-                "event_id": event_id,
-                "audio_path": audio_path.relative_to(ROOT).as_posix(),
-                "video_path": video_path.relative_to(ROOT).as_posix(),
-                "numerosity": n_audio,
-                "operation": "count",
+    rows = []
+    for row in ann.itertuples(index=False):
+        eid = str(row.event_id)
+        rel_stem = eid[5:] if eid.startswith("Data/") else eid
+        wav_path = media_dir / f"{rel_stem}.wav"
+        mp4_path = media_dir / f"{rel_stem}.mp4"
+        if wav_path.exists() and mp4_path.exists():
+            rows.append({
+                "event_id": eid,
+                "audio_path": wav_path.relative_to(ROOT).as_posix(),
+                "video_path": mp4_path.relative_to(ROOT).as_posix(),
+                "numerosity": int(row.numerosity),
             })
 
-    with DATASET_PATH.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=["event_id", "audio_path", "video_path", "numerosity", "operation"])
-        writer.writeheader()
-        writer.writerows(records)
+    if not rows:
+        raise RuntimeError("Nessuna coppia audio (.wav) + video (.mp4) trovata corrispondente alle annotazioni.")
 
-    dist = sorted(Counter(r["numerosity"] for r in records).items())
-    print(f"Salvato {DATASET_PATH} | Coppie valide: {len(records)} | Distribuzione: {dict(dist)}")
+    df = pd.DataFrame(rows)
+    df["source_group"] = extract_source_groups(df)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(output_path, index=False)
+    print(f"Dataset salvato in {output_path}: {len(df)} coppie ({df['source_group'].nunique()} gruppi sorgente).")
+    return df
 
 
 if __name__ == "__main__":
-    main()
+    DATASET_DIR.mkdir(parents=True, exist_ok=True)
+    build_dataset()

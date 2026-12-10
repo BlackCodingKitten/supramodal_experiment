@@ -6,6 +6,8 @@ import av
 import numpy as np
 import soundfile as sf
 import torch
+import torch.nn as nn
+import transformers
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
 from config import MAX_NEW_TOKENS, PROMPT, VIDEO_PARAMS, ModelSpec
@@ -21,6 +23,56 @@ def model_input_device(model: Any) -> torch.device:
         if param.device.type != "meta":
             return param.device
     return torch.device("cpu")
+
+
+def get_actual_model_dtype(model: Any, fallback: torch.dtype) -> torch.dtype:
+    for param in model.parameters():
+        if param.device.type != "meta" and param.is_floating_point():
+            return param.dtype
+    return fallback
+
+
+def get_runtime_metadata(model: Any, spec: ModelSpec, fallback_dtype: torch.dtype) -> dict[str, Any]:
+    actual_dtype = get_actual_model_dtype(model, fallback_dtype)
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg)
+    num_layers = getattr(text_cfg, "num_hidden_layers", None)
+    hidden_size = getattr(text_cfg, "hidden_size", None)
+    num_experts = getattr(text_cfg, "num_local_experts", getattr(text_cfg, "num_experts", None))
+    experts_per_tok = getattr(text_cfg, "num_experts_per_tok", getattr(text_cfg, "top_k", None))
+
+    active_params_est = total_params
+    if num_experts and experts_per_tok and num_experts > 0:
+        ratio = float(experts_per_tok) / float(num_experts)
+        active_params_est = int(total_params * (0.25 + 0.75 * ratio))
+    elif spec.total_params_b and spec.active_params_b and spec.total_params_b > 0:
+        active_params_est = int(total_params * (spec.active_params_b / spec.total_params_b))
+
+    return {
+        "model_key": spec.key,
+        "model_folder": spec.path.name,
+        "family": spec.family,
+        "architecture": spec.architecture,
+        "encoder_type": spec.encoder_type,
+        "is_moe": bool(spec.is_moe or (num_experts is not None and num_experts > 1)),
+        "declared_total_params_b": spec.total_params_b,
+        "declared_active_params_b": spec.active_params_b,
+        "total_parameters": int(total_params),
+        "trainable_parameters": int(trainable_params),
+        "active_parameters_est": int(active_params_est),
+        "num_experts": int(num_experts) if num_experts is not None else None,
+        "num_experts_per_tok": int(experts_per_tok) if experts_per_tok is not None else None,
+        "num_hidden_layers": int(num_layers) if num_layers is not None else None,
+        "hidden_size": int(hidden_size) if hidden_size is not None else None,
+        "actual_dtype": str(actual_dtype).replace("torch.", ""),
+        "cuda_available": bool(torch.cuda.is_available()),
+        "device": str(model_input_device(model)),
+        "torch_version": str(torch.__version__),
+        "transformers_version": str(transformers.__version__),
+    }
 
 
 def decode_audio_sf(path: str | Path) -> tuple[np.ndarray, int]:
@@ -129,7 +181,8 @@ def load_model_and_processor(spec: ModelSpec) -> tuple[Any, Any, torch.device, t
         device_map="auto" if has_cuda else "cpu",
     ).eval()
 
-    return model, processor, model_input_device(model), dtype
+    actual_dtype = get_actual_model_dtype(model, dtype)
+    return model, processor, model_input_device(model), actual_dtype
 
 
 def prepare_inputs(
@@ -169,6 +222,183 @@ def prepare_inputs(
             inputs = processor(text=[text], videos=[list(frames)], return_tensors="pt")
 
     return inputs.to(device=device, dtype=dtype)
+
+
+def inspect_sequence_positions(
+    processor: Any,
+    inputs: Any,
+    prompt: str = PROMPT,
+) -> dict[str, int | None]:
+    """Identifica le posizioni effettive nella sequenza di prefill senza fallback arbitrari."""
+    input_ids = inputs.input_ids[0].detach().cpu().tolist()
+    prefill_seq_len = len(input_ids)
+    tokenizer = getattr(processor, "tokenizer", processor)
+    text_prompt_tokens = len(tokenizer.encode(prompt, add_special_tokens=False))
+
+    media_token_ids: set[int] = set()
+    for obj in (processor, tokenizer):
+        for attr in ("audio_token_id", "video_token_id", "image_token_id", "media_token_id"):
+            val = getattr(obj, attr, None)
+            if isinstance(val, int) and val >= 0:
+                media_token_ids.add(val)
+
+    added_vocab = getattr(tokenizer, "get_added_vocab", lambda: {})()
+    for tok_str, tok_id in added_vocab.items():
+        low = tok_str.lower()
+        is_media_pad = any(k in low for k in ("audio", "video", "image", "media")) and "pad" in low
+        is_media_tag = any(
+            k in low for k in ("<|audio", "<|video", "<|image", "<start_of_audio>", "<start_of_image>")
+        )
+        if is_media_pad or is_media_tag:
+            media_token_ids.add(int(tok_id))
+
+    media_positions = [i for i, tid in enumerate(input_ids) if tid in media_token_ids]
+    if media_positions:
+        media_start_idx: int | None = int(min(media_positions))
+        media_end_idx: int | None = int(max(media_positions))
+        media_tokens_count: int | None = int(len(media_positions))
+        post_media_prompt_idx: int | None = (
+            int(media_end_idx + 1) if (media_end_idx + 1) < prefill_seq_len else None
+        )
+    else:
+        media_start_idx = None
+        media_end_idx = None
+        media_tokens_count = None
+        post_media_prompt_idx = None
+
+    return {
+        "prefill_seq_len": int(prefill_seq_len),
+        "text_prompt_tokens": int(text_prompt_tokens),
+        "media_tokens_count": media_tokens_count,
+        "media_start_idx": media_start_idx,
+        "media_end_idx": media_end_idx,
+        "post_media_prompt_idx": post_media_prompt_idx,
+        "last_prefill_idx": int(prefill_seq_len - 1),
+    }
+
+
+def find_decoder_layers(model: nn.Module, expected_blocks: int) -> nn.ModuleList:
+    candidates = [
+        (name, mod)
+        for name, mod in model.named_modules()
+        if isinstance(mod, nn.ModuleList) and len(mod) == expected_blocks
+    ]
+    if len(candidates) == 1:
+        return candidates[0][1]
+    for name, mod in candidates:
+        if "language" in name or "model.layers" in name or name.endswith("layers"):
+            return mod
+    raise RuntimeError(
+        f"Impossibile identificare univocamente i {expected_blocks} blocchi decoder; "
+        f"trovati: {[n for n, _ in candidates]}"
+    )
+
+
+@torch.inference_mode()
+def verify_hook_hidden_state_alignment(
+    model: Any,
+    inputs: Any,
+    decoder_layers: nn.ModuleList,
+    atol: float = 1e-2,
+) -> dict[str, Any]:
+    """Verifica numericamente che output_hidden_states[l] coincida con l'output del blocco l-1."""
+    hooked: dict[int, torch.Tensor] = {}
+    handles = []
+
+    for idx, block in enumerate(decoder_layers):
+        def make_hook(b_idx: int):
+            def hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
+                h = out[0] if isinstance(out, tuple) else out
+                if isinstance(h, torch.Tensor) and h.ndim == 3 and h.shape[1] > 1:
+                    hooked[b_idx] = h[0, -1].detach().float().cpu()
+            return hook
+        handles.append(block.register_forward_hook(make_hook(idx)))
+
+    try:
+        out = model.generate(
+            **inputs,
+            max_new_tokens=1,
+            do_sample=False,
+            return_dict_in_generate=True,
+            output_hidden_states=True,
+        )
+    finally:
+        for h in handles:
+            h.remove()
+
+    states = out.hidden_states[0]
+    n_blocks = len(decoder_layers)
+    if len(states) != n_blocks + 1:
+        raise RuntimeError(
+            f"Numero stati ({len(states)}) != numero blocchi decoder + 1 ({n_blocks + 1})."
+        )
+
+    seq_match = int(states[0].shape[1]) == int(inputs.input_ids.shape[1])
+    max_diffs_intermediate: list[float] = []
+    for b_idx in range(n_blocks - 1):
+        hs_vec = states[b_idx + 1][0, -1].detach().float().cpu()
+        hk_vec = hooked[b_idx]
+        max_diffs_intermediate.append(float(torch.max(torch.abs(hs_vec - hk_vec)).item()))
+
+    final_diff = float(
+        torch.max(torch.abs(states[n_blocks][0, -1].detach().float().cpu() - hooked[n_blocks - 1])).item()
+    )
+    max_inter_diff = max(max_diffs_intermediate) if max_diffs_intermediate else 0.0
+
+    return {
+        "n_states": len(states),
+        "n_decoder_blocks": n_blocks,
+        "input_len_equals_hidden_len": seq_match,
+        "max_abs_diff_intermediate_blocks": max_inter_diff,
+        "final_block_norm_diff": final_diff,
+        "intermediate_aligned": bool(max_inter_diff <= atol),
+    }
+
+
+@torch.inference_mode()
+def extract_moe_router_stats(model: Any, inputs: Any) -> dict[str, Any] | None:
+    """Registra statistiche di routing MoE (entropia normalizzata e top-1) se accessibili."""
+    router_records: dict[str, list[float]] = {}
+    handles = []
+
+    for name, module in model.named_modules():
+        low = name.lower()
+        if (low.endswith(".gate") or low.endswith(".router")) and isinstance(module, nn.Module):
+            def make_hook(layer_name: str):
+                def hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
+                    logits = out[0] if isinstance(out, tuple) else out
+                    if isinstance(logits, torch.Tensor) and logits.ndim >= 2 and logits.shape[-1] > 1:
+                        probs = torch.softmax(logits.detach().float(), dim=-1)
+                        n_exp = probs.shape[-1]
+                        ent = -(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1) / np.log(n_exp)
+                        top1 = probs.max(dim=-1).values
+                        router_records.setdefault(layer_name, []).append(float(ent.mean().cpu().item()))
+                        router_records.setdefault(f"{layer_name}__top1", []).append(float(top1.mean().cpu().item()))
+                return hook
+            handles.append(module.register_forward_hook(make_hook(name)))
+
+    if not handles:
+        return None
+
+    try:
+        model(**inputs, use_cache=False)
+    except Exception:
+        return None
+    finally:
+        for h in handles:
+            h.remove()
+
+    if not router_records:
+        return None
+
+    entropy_layers = {k: float(np.mean(v)) for k, v in router_records.items() if not k.endswith("__top1")}
+    top1_layers = {k.replace("__top1", ""): float(np.mean(v)) for k, v in router_records.items() if k.endswith("__top1")}
+    return {
+        "n_routed_layers": len(entropy_layers),
+        "mean_normalized_entropy": float(np.mean(list(entropy_layers.values()))) if entropy_layers else None,
+        "mean_top1_prob": float(np.mean(list(top1_layers.values()))) if top1_layers else None,
+        "per_layer_entropy": entropy_layers,
+    }
 
 
 @torch.inference_mode()

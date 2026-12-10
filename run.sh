@@ -10,29 +10,29 @@ else
     PYTHON="python3"
 fi
 
-if [[ -d "$ROOT_DIR/src" ]]; then
-    SRC_DIR="$ROOT_DIR/src"
-else
-    SRC_DIR="$ROOT_DIR"
-fi
-
 usage() {
     cat <<EOF
 Uso:
-  ./run.sh -<modello> [--from <step>] [--dataset <extremcount|synthetic>]
+  ./run.sh -<modello> [--dataset <extremcount|synthetic>] [--from <02..08>] [--skip-steering] [--with-patching]
+  ./run.sh --prepare-only --dataset <extremcount|synthetic>
+  ./run.sh --cross-model [--dataset <extremcount|synthetic>]
 
-Modelli supportati (case-insensitive, con o senza '-' iniziale):
-  -pilota          -> WeMM-Video-2B (output/pilota)
-  -WeMM-2B         -> WeMM-Video-2B (output/wemm-2b)
-  -WeMM-4B         -> WeMM-Video-4B (output/wemm-4b)
-  -WeMM-9B         -> WeMM-Video-9B (output/wemm-9b)
-  -WeMM-35B-A3B    -> WeMM-Video-35B-A3B (output/wemm-35b-a3b)
-  -gemma4-12B      -> Gemma-4-12B-Unified (output/gemma4-12b)
+Modelli supportati:
+  -pilota          -> WeMM-Video-2B (output/pilota su extremcount; output/synthetic/pilota su synthetic)
+  -WeMM-2B         -> WeMM-Video-2B
+  -WeMM-4B         -> WeMM-Video-4B
+  -WeMM-9B         -> WeMM-Video-9B
+  -WeMM-35B-A3B    -> WeMM-Video-35B-A3B
+  -gemma4-12B      -> Gemma-4-12B-Unified
 
 Opzioni:
-  --from <02..08>               Parte da uno step specifico (default: 02)
-  --dataset <extremcount|synthetic>  Seleziona il dataset (default: extremcount)
-  -h, --help                    Mostra questo messaggio
+  --dataset <name>   Dataset: extremcount (default) | synthetic
+  --from <02..08>    Riprende dal passo indicato (default: 02)
+  --skip-steering    Salta lo step 07_causal_steering.py
+  --with-patching    Include lo step 08_activation_patching.py (disattivo di default per costo GPU)
+  --prepare-only     Prepara solo dataset e confondenti (01 + 01b oppure 09)
+  --cross-model      Esegue 10_cross_model_analysis.py sui modelli disponibili
+  -h, --help         Mostra questo messaggio
 EOF
 }
 
@@ -41,40 +41,106 @@ if [[ $# -lt 1 ]]; then
     exit 1
 fi
 
-RAW_ARG="$1"
-shift
-
-if [[ "$RAW_ARG" == "-h" || "$RAW_ARG" == "--help" ]]; then
-    usage
-    exit 0
-fi
-
-MODEL_NORM="$(echo "${RAW_ARG#-}" | tr '[:upper:]' '[:lower:]')"
+RAW_ARG=""
+DATASET="extremcount"
 START_STEP="02"
-DATASET_NAME="extremcount"
+SKIP_STEERING=0
+WITH_PATCHING=0
+PREPARE_ONLY=0
+RUN_CROSS_MODEL=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --dataset)
+            DATASET="$2"
+            shift 2
+            ;;
         --from)
             START_STEP="$2"
             shift 2
             ;;
-        --dataset)
-            DATASET_NAME="$2"
-            shift 2
+        --skip-steering)
+            SKIP_STEERING=1
+            shift
+            ;;
+        --with-patching)
+            WITH_PATCHING=1
+            shift
+            ;;
+        --prepare-only)
+            PREPARE_ONLY=1
+            shift
+            ;;
+        --cross-model)
+            RUN_CROSS_MODEL=1
+            shift
             ;;
         -h|--help)
             usage
             exit 0
             ;;
+        -*)
+            if [[ -z "$RAW_ARG" ]]; then
+                RAW_ARG="$1"
+                shift
+            else
+                echo "Errore: opzione non riconosciuta '$1'"
+                usage
+                exit 1
+            fi
+            ;;
         *)
-            echo "Errore: opzione non riconosciuta '$1'"
-            usage
-            exit 1
+            if [[ -z "$RAW_ARG" ]]; then
+                RAW_ARG="$1"
+                shift
+            else
+                echo "Errore: argomento inatteso '$1'"
+                usage
+                exit 1
+            fi
             ;;
     esac
 done
 
+prepare_dataset() {
+    if [[ "$DATASET" == "extremcount" ]]; then
+        if [[ ! -f "$ROOT_DIR/data/dataset/count_pairs.csv" ]]; then
+            echo "=== [01] Costruzione dataset ExtremCountAV ==="
+            "$PYTHON" "$ROOT_DIR/src/01_build_dataset.py"
+        fi
+        if [[ ! -f "$ROOT_DIR/data/dataset/stimulus_confounds.csv" ]]; then
+            echo "=== [01b] Estrazione confondenti ExtremCountAV ==="
+            "$PYTHON" "$ROOT_DIR/src/01b_extract_confounds.py"
+        fi
+    elif [[ "$DATASET" == "synthetic" ]]; then
+        if [[ ! -f "$ROOT_DIR/data/synthetic/synthetic_count_pairs.csv" ]]; then
+            echo "=== [09] Costruzione dataset sintetico controllato ==="
+            "$PYTHON" "$ROOT_DIR/src/09_build_synthetic_dataset.py"
+        fi
+    else
+        echo "Errore: dataset '$DATASET' non valido (usa extremcount o synthetic)."
+        exit 1
+    fi
+}
+
+if [[ "$PREPARE_ONLY" -eq 1 ]]; then
+    prepare_dataset
+    exit 0
+fi
+
+if [[ "$RUN_CROSS_MODEL" -eq 1 ]]; then
+    echo "=== [10] Analisi Cross-Model (dataset=$DATASET) ==="
+    "$PYTHON" "$ROOT_DIR/src/10_cross_model_analysis.py" --dataset "$DATASET"
+    exit 0
+fi
+
+if [[ -z "$RAW_ARG" ]]; then
+    echo "Errore: specifica un modello (es. -pilota, -WeMM-4B) oppure --prepare-only / --cross-model."
+    usage
+    exit 1
+fi
+
+MODEL_NORM="$(echo "${RAW_ARG#-}" | tr '[:upper:]' '[:lower:]')"
 RUN_NAME=""
 case "$MODEL_NORM" in
     pilota)
@@ -101,29 +167,16 @@ case "$MODEL_NORM" in
         ;;
 esac
 
-if [[ -n "$RUN_NAME" ]]; then
-    OUT_FOLDER="$RUN_NAME"
-elif [[ "$DATASET_NAME" == "synthetic" ]]; then
-    OUT_FOLDER="${MODEL_KEY}_synthetic"
+OUT_FOLDER="${RUN_NAME:-$MODEL_KEY}"
+if [[ "$DATASET" == "synthetic" ]]; then
+    OUT_DIR="$ROOT_DIR/output/synthetic/$OUT_FOLDER"
 else
-    OUT_FOLDER="$MODEL_KEY"
+    OUT_DIR="$ROOT_DIR/output/$OUT_FOLDER"
 fi
-
-OUT_DIR="$ROOT_DIR/output/$OUT_FOLDER"
 mkdir -p "$OUT_DIR"
 LOG_FILE="$OUT_DIR/run.log"
 
-if [[ "$DATASET_NAME" == "synthetic" ]]; then
-    if [[ ! -f "$ROOT_DIR/data/synthetic/synthetic_count_pairs.csv" ]]; then
-        echo "=== [09] Costruzione dataset sintetico controllato ==="
-        "$PYTHON" "$SRC_DIR/09_build_synthetic_dataset.py" | tee -a "$LOG_FILE"
-    fi
-else
-    if [[ ! -f "$ROOT_DIR/data/dataset/count_pairs.csv" && -f "$SRC_DIR/01_build_dataset.py" ]]; then
-        echo "=== [01] Costruzione dataset appaiato ==="
-        "$PYTHON" "$SRC_DIR/01_build_dataset.py" | tee -a "$LOG_FILE"
-    fi
-fi
+prepare_dataset 2>&1 | tee -a "$LOG_FILE"
 
 STEPS=(
     "02_run_behavioral.py"
@@ -135,13 +188,13 @@ STEPS=(
     "08_activation_patching.py"
 )
 
-EXTRA_ARGS=(--model "$MODEL_KEY" --dataset "$DATASET_NAME")
+EXTRA_ARGS=(--model "$MODEL_KEY" --dataset "$DATASET")
 if [[ -n "$RUN_NAME" ]]; then
     EXTRA_ARGS+=(--run-name "$RUN_NAME")
 fi
 
 echo "============================================================" | tee -a "$LOG_FILE"
-echo "Avvio esperimento | model=$MODEL_KEY | dataset=$DATASET_NAME | output=output/$OUT_FOLDER" | tee -a "$LOG_FILE"
+echo "Avvio esperimento | model=$MODEL_KEY | dataset=$DATASET | output=$OUT_DIR" | tee -a "$LOG_FILE"
 echo "Data: $(date '+%Y-%m-%d %H:%M:%S')" | tee -a "$LOG_FILE"
 echo "============================================================" | tee -a "$LOG_FILE"
 
@@ -150,16 +203,24 @@ for step in "${STEPS[@]}"; do
     STEP_NUM="${step%%_*}"
     if [[ "$STEP_NUM" == "$START_STEP" || "$STARTED" -eq 1 ]]; then
         STARTED=1
+        if [[ "$STEP_NUM" == "07" && "$SKIP_STEERING" -eq 1 ]]; then
+            echo ">>> Skip $step (--skip-steering) <<<" | tee -a "$LOG_FILE"
+            continue
+        fi
+        if [[ "$STEP_NUM" == "08" && "$WITH_PATCHING" -eq 0 ]]; then
+            echo ">>> Skip $step (usa --with-patching per includerlo) <<<" | tee -a "$LOG_FILE"
+            continue
+        fi
         echo "" | tee -a "$LOG_FILE"
         echo ">>> Esecuzione $step (${EXTRA_ARGS[*]}) <<<" | tee -a "$LOG_FILE"
-        "$PYTHON" "$SRC_DIR/$step" "${EXTRA_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
+        "$PYTHON" "$ROOT_DIR/src/$step" "${EXTRA_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
     fi
 done
 
 if [[ "$STARTED" -eq 0 ]]; then
-    echo "Errore: step '--from $START_STEP' non valido (usa 02, 03, 04, 05, 06, 07 o 08)."
+    echo "Errore: step '--from $START_STEP' non valido (usa 02..08)."
     exit 1
 fi
 
 echo "" | tee -a "$LOG_FILE"
-echo "Completato con successo: output/$OUT_FOLDER" | tee -a "$LOG_FILE"
+echo "Completato con successo: $OUT_DIR" | tee -a "$LOG_FILE"

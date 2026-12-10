@@ -35,3 +35,33 @@ pydantic_core==2.50.5
 stack-data==0.6.3
 torchcodec==0.10.0+cu130
 widgetsnbextension==4.0.16
+
+# ==============================================================================
+# Dipendenze dirette della pipeline (compatibili con ambiente WeMM-Video-2B)
+# ==============================================================================
+torch>=2.4.0
+transformers>=4.45.0
+accelerate>=0.34.0
+numpy>=1.26.0,<3.0.0
+pandas>=2.1.0
+scipy>=1.11.0
+scikit-learn>=1.4.0
+matplotlib>=3.8.0
+soundfile>=0.12.1
+av>=12.0.0
+tqdm>=4.66.0
+threadpoolctl>=3.2.0
+
+# ==============================================================================
+# Dipendenze per test automatici e sviluppo
+# ==============================================================================
+pytest>=8.0.0
+
+# ==============================================================================
+# Dipendenze remote-code / opzionali / hardware CUDA (non sovrascrivere se già nel .venv)
+# - WeMM-Video remote code: einops, timm, qwen-vl-utils, librosa, torchaudio
+# - Accelerazione CUDA opzionale: flash-attn, bitsandbytes
+# ==============================================================================
+einops>=0.7.0
+timm>=0.9.16
+torchaudio>=2.4.0

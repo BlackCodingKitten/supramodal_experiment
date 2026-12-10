@@ -1,132 +1,106 @@
 from pathlib import Path
-from typing import Any
 
-import av
 import numpy as np
 import pandas as pd
-import soundfile as sf
-from scipy.signal import find_peaks
-from scipy.stats import spearmanr
 from tqdm import tqdm
 
-from config import CONFOUNDS_DIAG_PATH, CONFOUNDS_PATH, DATASET_PATH, ROOT
+from config import (
+    CONFOUNDS_DIAG_PATH,
+    CONFOUNDS_PATH,
+    DATASET_PATH,
+    ROOT,
+    SEED,
+    VIDEO_PARAMS,
+    extract_source_groups,
+    require_files,
+    set_global_seed,
+)
+from modeling import decode_audio_sf, decode_video_pyav
 
 
-def extract_audio_features(path: Path) -> dict[str, float]:
-    samples, sr = sf.read(path, dtype="float32", always_2d=True)
-    mono = samples.mean(axis=1).astype(np.float64)
-    duration = float(len(mono) / sr)
-    rms = float(np.sqrt(np.mean(mono ** 2)))
-    log_rms = float(np.log(rms + 1e-8))
+def compute_audio_confounds(audio_path: Path) -> dict[str, float]:
+    wav, sr = decode_audio_sf(audio_path)
+    duration_s = float(len(wav) / max(sr, 1))
+    rms = float(np.sqrt(np.mean(wav ** 2))) if len(wav) > 0 else np.nan
+    log_rms = float(np.log1p(max(rms, 0.0) * 1e4)) if np.isfinite(rms) else np.nan
 
-    # Inviluppo di ampiezza con finestra da 50 ms per stimare modulazione e onset rate
     win = max(1, int(round(0.05 * sr)))
-    kernel = np.ones(win, dtype=np.float64) / win
-    env = np.convolve(np.abs(mono), kernel, mode="same")
-    env_std = float(np.std(env))
-    env_norm = (env - env.min()) / (np.ptp(env) + 1e-12)
-    peaks, _ = find_peaks(env_norm, prominence=0.15, distance=max(1, int(round(0.15 * sr))))
-    onset_rate = float(len(peaks) / max(duration, 1e-6))
+    if len(wav) >= win:
+        n_frames = len(wav) // win
+        framed = np.abs(wav[: n_frames * win]).reshape(n_frames, win).mean(axis=1)
+        env_std = float(np.std(framed))
+    else:
+        env_std = float(np.std(np.abs(wav))) if len(wav) > 0 else np.nan
 
     return {
-        "audio_duration_s": duration,
+        "audio_duration_s": duration_s,
         "audio_log_rms": log_rms,
         "audio_env_std": env_std,
-        "audio_onset_rate": onset_rate,
     }
 
 
-def extract_video_features(path: Path) -> dict[str, float]:
-    prev_gray: np.ndarray | None = None
-    diffs: list[float] = []
-    n_frames = 0
-
-    with av.open(str(path)) as container:
-        stream = container.streams.video[0]
-        fps = float(stream.average_rate or stream.guessed_rate or 0.0)
-        if fps <= 0:
-            raise ValueError(f"FPS non valido: {path}")
-
-        for frame in container.decode(video=0):
-            # Downsample leggero per velocità e robustezza al rumore di compressione
-            rgb = frame.to_ndarray(format="rgb24")[::4, ::4, :].astype(np.float32)
-            gray = rgb.mean(axis=2)
-            if prev_gray is not None:
-                diffs.append(float(np.mean(np.abs(gray - prev_gray))))
-            prev_gray = gray
-            n_frames += 1
-
-    if n_frames == 0:
-        raise ValueError(f"Nessun frame decodificabile: {path}")
-
-    duration = float(n_frames / fps)
-    motion = np.asarray(diffs, dtype=np.float64) if diffs else np.zeros(1, dtype=np.float64)
-    motion_mean = float(np.mean(motion))
-    motion_std = float(np.std(motion))
-    motion_norm = (motion - motion.min()) / (np.ptp(motion) + 1e-12)
-    peaks, _ = find_peaks(motion_norm, prominence=0.15, distance=max(1, int(round(0.15 * fps))))
-    motion_peak_rate = float(len(peaks) / max(duration, 1e-6))
+def compute_video_confounds(video_path: Path) -> dict[str, float]:
+    frames, meta = decode_video_pyav(video_path, VIDEO_PARAMS)
+    duration_s = float(meta["duration"])
+    if frames.shape[0] >= 2:
+        gray = frames.astype(np.float32).mean(axis=-1) / 255.0
+        diffs = np.abs(np.diff(gray, axis=0)).mean(axis=(1, 2))
+        motion_mean = float(np.mean(diffs))
+        motion_std = float(np.std(diffs))
+    else:
+        motion_mean = 0.0
+        motion_std = 0.0
 
     return {
-        "video_duration_s": duration,
-        "video_fps": fps,
+        "video_duration_s": duration_s,
         "video_motion_mean": motion_mean,
         "video_motion_std": motion_std,
-        "video_motion_peak_rate": motion_peak_rate,
     }
 
 
-def main() -> None:
-    df = pd.read_csv(DATASET_PATH)
-    rows: list[dict[str, Any]] = []
+def extract_confounds(
+    dataset_path: Path = DATASET_PATH,
+    output_path: Path = CONFOUNDS_PATH,
+    diag_path: Path = CONFOUNDS_DIAG_PATH,
+) -> pd.DataFrame:
+    set_global_seed(SEED)
+    require_files([dataset_path], "01_build_dataset.py")
+    df = pd.read_csv(dataset_path)
+    source_groups = extract_source_groups(df)
 
-    for row in tqdm(df.itertuples(index=False), total=len(df), desc="Confondenti fisici"):
-        rec: dict[str, Any] = {"event_id": row.event_id, "numerosity": int(row.numerosity)}
+    rows = []
+    diag_rows = []
+    for idx, row in enumerate(tqdm(df.itertuples(index=False), total=len(df), desc="Confounds", unit="pair")):
+        rec = {
+            "event_id": row.event_id,
+            "source_group": source_groups.iloc[idx],
+            "numerosity": int(row.numerosity),
+            "audio_duration_s": np.nan,
+            "audio_log_rms": np.nan,
+            "audio_env_std": np.nan,
+            "video_duration_s": np.nan,
+            "video_motion_mean": np.nan,
+            "video_motion_std": np.nan,
+        }
         try:
-            rec.update(extract_audio_features(ROOT / row.audio_path))
+            rec.update(compute_audio_confounds(ROOT / row.audio_path))
         except Exception as exc:
-            rec["audio_confound_error"] = f"{type(exc).__name__}: {exc}"
+            diag_rows.append({"event_id": row.event_id, "modality": "audio", "error": f"{type(exc).__name__}: {exc}"})
 
         try:
-            rec.update(extract_video_features(ROOT / row.video_path))
+            rec.update(compute_video_confounds(ROOT / row.video_path))
         except Exception as exc:
-            rec["video_confound_error"] = f"{type(exc).__name__}: {exc}"
+            diag_rows.append({"event_id": row.event_id, "modality": "video", "error": f"{type(exc).__name__}: {exc}"})
 
         rows.append(rec)
 
-    conf_df = pd.DataFrame(rows)
-    conf_df.to_csv(CONFOUNDS_PATH, index=False)
-
-    # Tabella diagnostica: distingue confondenti estrinseci vs variabili cinematiche accoppiate
-    feature_meta = [
-        ("audio_duration_s", "extrinsic_audio"),
-        ("audio_log_rms", "extrinsic_audio"),
-        ("audio_env_std", "extrinsic_audio"),
-        ("audio_onset_rate", "kinematic_rate_audio"),
-        ("video_duration_s", "extrinsic_video"),
-        ("video_motion_mean", "extrinsic_video"),
-        ("video_motion_std", "extrinsic_video"),
-        ("video_motion_peak_rate", "kinematic_rate_video"),
-    ]
-    diag_rows = []
-    for col, role in feature_meta:
-        if col not in conf_df.columns:
-            continue
-        valid = conf_df[["numerosity", col]].dropna()
-        res = spearmanr(valid["numerosity"], valid[col])
-        diag_rows.append({
-            "feature": col,
-            "role": role,
-            "n_valid": len(valid),
-            "spearman_with_numerosity": float(res.statistic),
-            "p_value": float(res.pvalue),
-        })
-
-    diag_df = pd.DataFrame(diag_rows)
-    diag_df.to_csv(CONFOUNDS_DIAG_PATH, index=False)
-    print(f"Salvati confondenti in {CONFOUNDS_PATH}")
-    print(diag_df.to_string(index=False))
+    out_df = pd.DataFrame(rows)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    out_df.to_csv(output_path, index=False)
+    pd.DataFrame(diag_rows).to_csv(diag_path, index=False)
+    print(f"Confondenti salvati in {output_path} ({len(out_df)} righe, {len(diag_rows)} anomalie).")
+    return out_df
 
 
 if __name__ == "__main__":
-    main()
+    extract_confounds()
