@@ -10,7 +10,7 @@
       "accuracy": 0.2027972028,
       "valid_rate": 1.0,
       "mae": 2.0979020979,
-      "mean_seconds": 0.2436223776
+      "mean_seconds": 0.2530629371
     },
     "video": {
       "n_total": 143,
@@ -19,7 +19,7 @@
       "accuracy": 0.0791366906,
       "valid_rate": 0.9856115108,
       "mae": 3.2773722628,
-      "mean_seconds": 0.9745524476
+      "mean_seconds": 0.9814335664
     }
   },
   "valid_pairs": 137,
