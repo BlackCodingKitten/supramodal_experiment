@@ -1,0 +1,78 @@
+
+GROUND TRUTH
+numerosity
+2     20
+3     26
+4     16
+5     23
+6     18
+7     14
+8     12
+9     10
+10     4
+Name: count, dtype: int64
+
+DISTRIBUZIONE DELLE PREDIZIONI
+modality    audio  video
+prediction              
+0.0             0      4
+1.0             7     37
+2.0            34     78
+3.0            15     12
+4.0            33      1
+5.0            24      2
+7.0             3      0
+8.0             7      0
+9.0             4      0
+10.0           14      3
+15.0            2      0
+
+CORRELAZIONE CON LA GROUND TRUTH
+audio 0.4744831009915307
+video 0.21597286842873104
+
+BIAS NUMERICO
+modality
+audio   -0.517483
+video   -3.072993
+dtype: float64
+
+FILE NON DECODIFICABILI
+                           event_id                                              error
+199  Data/ExtremCountAV/a7cRojOdljw  InvalidDataError: [Errno 1094995529] Invalid d...
+255  Data/ExtremCountAV/hPuylJBmk_8  InvalidDataError: [Errno 1094995529] Invalid d...
+277  Data/ExtremCountAV/sFnX5gB99r8  InvalidDataError: [Errno 1094995529] Invalid d...
+279  Data/ExtremCountAV/uby2dcP6cmw  InvalidDataError: [Errno 1094995529] Invalid d...
+
+Linear probing: 100%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 25/25 [00:00<00:00, 37.50layer/s]
+
+Coppie: 139 | Gruppi sorgente stimati: 134 | Stati: 25
+
+Baseline e controllo token count:
+ layer train  test        kind      mae        r2  spearman
+    -1  none  both      median 1.920863 -0.001179       NaN
+    -1  none  both        mean 1.942250 -0.002948 -0.099445
+    -1 audio audio token_count 1.879982  0.102380  0.359273
+    -1 video video token_count 1.848816  0.134063  0.412237
+
+Miglior layer per MAE (esplorativo):
+ layer train  test         kind      mae       r2  spearman
+    13 audio audio hidden_state 1.557931 0.349025  0.594166
+    16 audio video hidden_state 1.889044 0.050203  0.246116
+    18 video audio hidden_state 1.890481 0.065985  0.417579
+    15 video video hidden_state 1.542128 0.316400  0.574332
+
+Risultati: /home/deodati/Desktop/supramodal_research/output/pilota/linear_probe
+
+
+
+ layer      comparison     rho  partial_rho
+    16 audio-numerical 0.18840     0.181018
+     5     audio-video 0.33228     0.065434
+    14 video-numerical 0.11057     0.089566
+
+Saved to /home/deodati/Desktop/supramodal_research/output/pilota/rsa
+
+
+
+Risultato del test pilota: 
