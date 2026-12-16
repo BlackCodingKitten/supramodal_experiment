@@ -1,0 +1,140 @@
+{
+  "model": "wemm-2b",
+  "dataset": "synthetic",
+  "causal_alignment": {
+    "audio": {
+      "n_states": 25,
+      "n_decoder_blocks": 24,
+      "input_len_equals_hidden_len": true,
+      "max_abs_diff_intermediate_blocks": 0.0,
+      "final_block_norm_diff": 24.9375,
+      "intermediate_aligned": true
+    },
+    "video": {
+      "n_states": 25,
+      "n_decoder_blocks": 24,
+      "input_len_equals_hidden_len": true,
+      "max_abs_diff_intermediate_blocks": 0.0,
+      "final_block_norm_diff": 24.78125,
+      "intermediate_aligned": true
+    }
+  },
+  "validation": "5-fold GroupKFold out-of-sample discovery/test (Nested CV Ridge)",
+  "fold_target_states": [
+    10,
+    13,
+    13,
+    19,
+    10
+  ],
+  "fold_step_scales": [
+    {
+      "audio": {
+        "shared": 0.016253709581671376,
+        "audio": 0.016834790512696575,
+        "video": 0.010031306548878162,
+        "orthogonal_ctrl": 0.0018954232041233038,
+        "random_ctrl": 0.003337314311830795,
+        "token_count": 0.017856993604523013
+      },
+      "video": {
+        "shared": 0.011140024427118528,
+        "audio": 0.004882396416132878,
+        "video": 0.012885326807973255,
+        "orthogonal_ctrl": 0.00247879139692031,
+        "random_ctrl": 0.0022107268873719846,
+        "token_count": 0.02933652091066427
+      }
+    },
+    {
+      "audio": {
+        "shared": 0.11557394293628594,
+        "audio": 0.0713270236735682,
+        "video": 0.11103304962037029,
+        "orthogonal_ctrl": 0.006957525947266633,
+        "random_ctrl": 0.006764333668882113,
+        "token_count": 0.055269422167931244
+      },
+      "video": {
+        "shared": 0.0852312750129841,
+        "audio": 0.02876064981499637,
+        "video": 0.1033885936219,
+        "orthogonal_ctrl": 0.008522560742161614,
+        "random_ctrl": 0.0058023318503184875,
+        "token_count": 0.060457194152949895
+      }
+    },
+    {
+      "audio": {
+        "shared": 0.10859341343400984,
+        "audio": 0.06352502791540632,
+        "video": 0.09991879293275485,
+        "orthogonal_ctrl": 0.01126750773708939,
+        "random_ctrl": 0.012300519569904907,
+        "token_count": 0.05143270276328684
+      },
+      "video": {
+        "shared": 0.07277743460274594,
+        "audio": 0.02159234679415978,
+        "video": 0.08795164327425534,
+        "orthogonal_ctrl": 0.007563213587855162,
+        "random_ctrl": 0.008564710242395959,
+        "token_count": 0.05740833698851985
+      }
+    },
+    {
+      "audio": {
+        "shared": 0.3152866451978361,
+        "audio": 0.22453575563790534,
+        "video": 0.2578894646626051,
+        "orthogonal_ctrl": 0.08152779253049333,
+        "random_ctrl": 0.09677965999802178,
+        "token_count": 0.18181852846066865
+      },
+      "video": {
+        "shared": 0.2910412891829268,
+        "audio": 0.08864470213648123,
+        "video": 0.3579410196996797,
+        "orthogonal_ctrl": 0.048401389362053564,
+        "random_ctrl": 0.08304285296248239,
+        "token_count": 0.18418756145210627
+      }
+    },
+    {
+      "audio": {
+        "shared": 0.017598166586019866,
+        "audio": 0.017279463404532198,
+        "video": 0.011408740657451979,
+        "orthogonal_ctrl": 0.0024369955823097555,
+        "random_ctrl": 0.003911818589274939,
+        "token_count": 0.018568497373209102
+      },
+      "video": {
+        "shared": 0.012035441045436024,
+        "audio": 0.006365669527279994,
+        "video": 0.013182190812061673,
+        "orthogonal_ctrl": 0.0025582708150189673,
+        "random_ctrl": 0.0030330946965467856,
+        "token_count": 0.03208535613129578
+      }
+    }
+  ],
+  "alphas": [
+    -2.0,
+    -1.0,
+    0.0,
+    1.0,
+    2.0
+  ],
+  "digit_tokens": {
+    "1": 16,
+    "2": 17,
+    "3": 18,
+    "4": 19,
+    "5": 20,
+    "6": 21,
+    "7": 22,
+    "8": 23,
+    "9": 24
+  }
+}

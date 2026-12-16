@@ -1,0 +1,38 @@
+{
+  "model": "wemm-2b",
+  "dataset": "synthetic",
+  "causal_alignment": {
+    "audio": {
+      "n_states": 25,
+      "n_decoder_blocks": 24,
+      "input_len_equals_hidden_len": true,
+      "max_abs_diff_intermediate_blocks": 0.0,
+      "final_block_norm_diff": 24.9375,
+      "intermediate_aligned": true
+    },
+    "video": {
+      "n_states": 25,
+      "n_decoder_blocks": 24,
+      "input_len_equals_hidden_len": true,
+      "max_abs_diff_intermediate_blocks": 0.0,
+      "final_block_norm_diff": 24.78125,
+      "intermediate_aligned": true
+    }
+  },
+  "validated_positions": [
+    "last_prefill"
+  ],
+  "candidate_blocks": [
+    0,
+    3,
+    6,
+    9,
+    12,
+    15,
+    18,
+    22
+  ],
+  "statistical_unit": "recipient source_group (cluster-aggregated before bootstrap & sign-flip test)",
+  "n_boot": 2000,
+  "n_perm": 2000
+}
